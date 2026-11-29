@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -714,6 +715,7 @@ def test_cli_train_real_sft_uses_backend_tokenizer_once(
         resume_from: Path | None = None,
         on_checkpoint_saved: Any = None,
         backend: Any = None,
+        dataset_manifest_sha256: str | None = None,
     ) -> SftRunResult:
         del resume_from, on_checkpoint_saved
         # Simulate run_sft loading model/tokenizer from the passed cached backend.
@@ -722,6 +724,7 @@ def test_cli_train_real_sft_uses_backend_tokenizer_once(
         captured["train_examples"] = train_examples
         captured["eval_examples"] = eval_examples
         captured["backend"] = backend
+        captured["dataset_manifest_sha256"] = dataset_manifest_sha256
         manifest_path = work_dir / "run_manifest.json"
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         manifest_path.write_text("{}", encoding="utf-8")
@@ -759,6 +762,8 @@ def test_cli_train_real_sft_uses_backend_tokenizer_once(
     assert res.exit_code == 0, res.output
     assert fake_backend.load_calls == 1
     assert captured["pad_token_id"] == 151643
+    assert isinstance(captured["dataset_manifest_sha256"], str)
+    assert len(captured["dataset_manifest_sha256"]) == 64
     assert len(captured["train_examples"]) > 0
     for ex in captured["train_examples"]:
         assert all(tid >= token_offset for tid in ex.input_ids)
@@ -1133,5 +1138,400 @@ def test_cached_training_backend_verification_level_unwrapping(
         backend=cached_unsloth,
     )
     assert res_cpu.verification_level == "mock_only"
+
+
+def test_cli_sync_skip_if_verified_with_zero_local_checkpoints(tmp_path: Path) -> None:
+    local_ckpt = _create_valid_adapter_checkpoint(
+        tmp_path / "seed_local" / "checkpoint-10",
+        step=10,
+        payload=b"step-10-weights",
+    )
+    drive_run = tmp_path / "drive" / "checkpoints" / "sft_smoke"
+    seed_sync = runner.invoke(
+        app,
+        [
+            "sync",
+            "--model",
+            str(CONFIGS_DIR / "models" / "qwen38_27b_official.yaml"),
+            "--hardware",
+            str(CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml"),
+            "--storage",
+            str(CONFIGS_DIR / "storage" / "drive_primary.yaml"),
+            "--data",
+            str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--local-ckpt-dir",
+            str(local_ckpt),
+            "--drive-run-dir",
+            str(drive_run),
+            "--step",
+            "10",
+        ],
+    )
+    assert seed_sync.exit_code == 0, seed_sync.output
+
+    # 1. Fresh work_dir with zero local checkpoints + --skip-if-verified succeeds against Drive.
+    empty_work = tmp_path / "fresh_work"
+    res_no_dir = runner.invoke(
+        app,
+        [
+            "sync",
+            "--model",
+            str(CONFIGS_DIR / "models" / "qwen38_27b_official.yaml"),
+            "--hardware",
+            str(CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml"),
+            "--storage",
+            str(CONFIGS_DIR / "storage" / "drive_primary.yaml"),
+            "--data",
+            str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--work-dir",
+            str(empty_work),
+            "--drive-run-dir",
+            str(drive_run),
+            "--skip-if-verified",
+        ],
+    )
+    assert res_no_dir.exit_code == 0, res_no_dir.output
+    payload_no_dir = json.loads(res_no_dir.output)
+    assert payload_no_dir["status"] == "already_verified"
+    assert Path(payload_no_dir["checkpoint_dir"]) == drive_run / "checkpoint-10"
+    assert payload_no_dir["step"] == 10
+
+    # 2. Empty work_dir/checkpoints directory (0 checkpoint-* subdirs) also resolves Drive cleanly.
+    (empty_work / "checkpoints").mkdir(parents=True)
+    res_empty_ckpts = runner.invoke(
+        app,
+        [
+            "sync",
+            "--model",
+            str(CONFIGS_DIR / "models" / "qwen38_27b_official.yaml"),
+            "--hardware",
+            str(CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml"),
+            "--storage",
+            str(CONFIGS_DIR / "storage" / "drive_primary.yaml"),
+            "--data",
+            str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--work-dir",
+            str(empty_work),
+            "--drive-run-dir",
+            str(drive_run),
+            "--skip-if-verified",
+        ],
+    )
+    assert res_empty_ckpts.exit_code == 0, res_empty_ckpts.output
+    assert json.loads(res_empty_ckpts.output)["status"] == "already_verified"
+
+    # 3. Without --skip-if-verified, zero local checkpoints still fails cleanly.
+    res_no_flag = runner.invoke(
+        app,
+        [
+            "sync",
+            "--model",
+            str(CONFIGS_DIR / "models" / "qwen38_27b_official.yaml"),
+            "--hardware",
+            str(CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml"),
+            "--storage",
+            str(CONFIGS_DIR / "storage" / "drive_primary.yaml"),
+            "--data",
+            str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--work-dir",
+            str(empty_work),
+            "--drive-run-dir",
+            str(drive_run),
+        ],
+    )
+    assert res_no_flag.exit_code != 0
+
+    # 4. With --skip-if-verified and no compatible Drive snapshot (empty Drive or mismatched model), fails cleanly.
+    res_empty_drive = runner.invoke(
+        app,
+        [
+            "sync",
+            "--model",
+            str(CONFIGS_DIR / "models" / "qwen38_27b_official.yaml"),
+            "--hardware",
+            str(CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml"),
+            "--storage",
+            str(CONFIGS_DIR / "storage" / "drive_primary.yaml"),
+            "--data",
+            str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--work-dir",
+            str(empty_work),
+            "--drive-run-dir",
+            str(tmp_path / "missing_drive"),
+            "--skip-if-verified",
+        ],
+    )
+    assert res_empty_drive.exit_code != 0
+
+    res_mismatch = runner.invoke(
+        app,
+        [
+            "sync",
+            "--model",
+            str(CONFIGS_DIR / "models" / "qwen38_27b_huihui.yaml"),
+            "--hardware",
+            str(CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml"),
+            "--storage",
+            str(CONFIGS_DIR / "storage" / "drive_primary.yaml"),
+            "--data",
+            str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--work-dir",
+            str(empty_work),
+            "--drive-run-dir",
+            str(drive_run),
+            "--skip-if-verified",
+        ],
+    )
+    assert res_mismatch.exit_code != 0
+
+
+def test_cli_dataset_manifest_and_sha256_parity_across_sync_train_and_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepared_dir = tmp_path / "prepared"
+    prep_res = runner.invoke(
+        app,
+        [
+            "prepare-data",
+            "--data",
+            str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--output-dir",
+            str(prepared_dir),
+        ],
+    )
+    assert prep_res.exit_code == 0, prep_res.output
+    manifest_file = prepared_dir / "dataset_manifest.json"
+    manifest_sha = hashlib.sha256(manifest_file.read_bytes()).hexdigest()
+
+    drive_root = tmp_path / "drive_root"
+    drive_run = drive_root / "checkpoints" / "sft_smoke"
+    work_1 = tmp_path / "work_step1"
+
+    # 1. Step 1 synced with --dataset-manifest binds dataset_manifest_sha256 in RunManifest & Drive meta.
+    train_1 = runner.invoke(
+        app,
+        [
+            "train",
+            "--model",
+            str(CONFIGS_DIR / "models" / "qwen38_27b_official.yaml"),
+            "--hardware",
+            str(CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml"),
+            "--storage",
+            str(CONFIGS_DIR / "storage" / "drive_primary.yaml"),
+            "--data",
+            str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--data-dir",
+            str(prepared_dir),
+            "--dataset-manifest",
+            str(manifest_file),
+            "--work-dir",
+            str(work_1),
+            "--drive-run-dir",
+            str(drive_run),
+            "--sync-to-drive",
+            "--cpu-micro-smoke",
+            "--micro-steps",
+            "1",
+        ],
+    )
+    assert train_1.exit_code == 0, train_1.output
+    run_manifest_1 = RunManifest.model_validate_json(
+        (work_1 / "run_manifest.json").read_text(encoding="utf-8")
+    )
+    assert run_manifest_1.dataset_manifest_sha256 == manifest_sha
+    ckpt1_meta = json.loads((drive_run / "checkpoint-1" / "checkpoint_meta.json").read_text(encoding="utf-8"))
+    assert ckpt1_meta["dataset_sha256"] == manifest_sha
+
+    # 2. train --resume with matching --dataset-manifest finds checkpoint-1 and writes step 2 manifest.
+    work_2 = tmp_path / "work_step2"
+    train_2 = runner.invoke(
+        app,
+        [
+            "train",
+            "--model",
+            str(CONFIGS_DIR / "models" / "qwen38_27b_official.yaml"),
+            "--hardware",
+            str(CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml"),
+            "--storage",
+            str(CONFIGS_DIR / "storage" / "drive_primary.yaml"),
+            "--data",
+            str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--data-dir",
+            str(prepared_dir),
+            "--dataset-manifest",
+            str(manifest_file),
+            "--work-dir",
+            str(work_2),
+            "--drive-run-dir",
+            str(drive_run),
+            "--resume",
+            "--sync-to-drive",
+            "--cpu-micro-smoke",
+            "--micro-steps",
+            "2",
+        ],
+    )
+    assert train_2.exit_code == 0, train_2.output
+    train_2_payload = json.loads(train_2.output)
+    assert train_2_payload["global_step"] == 2
+    assert Path(train_2_payload["resumed_from"]) == drive_run / "checkpoint-1"
+    run_manifest_2 = RunManifest.model_validate_json(
+        (work_2 / "run_manifest.json").read_text(encoding="utf-8")
+    )
+    assert run_manifest_2.dataset_manifest_sha256 == manifest_sha
+
+    # 3. export --export-config --dataset-manifest resolves Drive checkpoint-2; omitting --dataset-manifest fails.
+    base_dir = tmp_path / "base_qwen38"
+    base_dir.mkdir(parents=True)
+    (base_dir / "config.json").write_text('{"model_type":"qwen3_8"}', encoding="utf-8")
+    (base_dir / "tokenizer_config.json").write_text(
+        '{"chat_template":"{% for m in messages %}{{ m.content }}{% endfor %}"}',
+        encoding="utf-8",
+    )
+    (base_dir / "preprocessor_config.json").write_text('{"processor_class":"Qwen3_8Processor"}', encoding="utf-8")
+    _save_safetensors_file(
+        {
+            "model.language_model.layers.0.linear_attn.in_proj_qkv.weight": torch.ones((2, 2)),
+            "visual.blocks.0.attn.qkv.weight": torch.ones((2, 2)),
+        },
+        base_dir / "model.safetensors",
+    )
+
+    def _fake_merge(base_model_dir: Path, adapter_dir: Path, output_dir: Path):
+        shutil.copytree(base_model_dir, output_dir, dirs_exist_ok=True)
+        return verify_merged_multimodal_dir(output_dir)
+
+    monkeypatch.setattr(cli_mod, "merge_lora_preserving_multimodal", _fake_merge)
+
+    export_no_manifest = runner.invoke(
+        app,
+        [
+            "export",
+            "--export-config",
+            str(CONFIGS_DIR / "export" / "export_v1.yaml"),
+            "--drive-dir",
+            str(drive_root),
+            "--work-dir",
+            str(tmp_path / "work_exp_fail"),
+            "--base-model-dir",
+            str(base_dir),
+            "--merge-only",
+            "--host-ram-gb",
+            "128.0",
+            "--gpu-vram-gb",
+            "96.0",
+            "--temp-disk-free-gb",
+            "200.0",
+            "--drive-free-gb",
+            "200.0",
+        ],
+    )
+    assert export_no_manifest.exit_code != 0
+
+    export_with_manifest = runner.invoke(
+        app,
+        [
+            "export",
+            "--export-config",
+            str(CONFIGS_DIR / "export" / "export_v1.yaml"),
+            "--dataset-manifest",
+            str(manifest_file),
+            "--drive-dir",
+            str(drive_root),
+            "--work-dir",
+            str(tmp_path / "work_exp_ok"),
+            "--base-model-dir",
+            str(base_dir),
+            "--merge-only",
+            "--host-ram-gb",
+            "128.0",
+            "--gpu-vram-gb",
+            "96.0",
+            "--temp-disk-free-gb",
+            "200.0",
+            "--drive-free-gb",
+            "200.0",
+        ],
+    )
+    assert export_with_manifest.exit_code == 0, export_with_manifest.output
+    assert json.loads(export_with_manifest.output)["status"] == "merged_only"
+
+    # 4. --dataset-sha256 override parity across train -> RunManifest -> export.
+    explicit_sha = "e" * 64
+    drive_root_sha = tmp_path / "drive_root_sha"
+    work_sha = tmp_path / "work_sha"
+    train_sha = runner.invoke(
+        app,
+        [
+            "train",
+            "--data",
+            str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--data-dir",
+            str(prepared_dir),
+            "--dataset-sha256",
+            explicit_sha,
+            "--work-dir",
+            str(work_sha),
+            "--drive-run-dir",
+            str(drive_root_sha / "checkpoints" / "sft_smoke"),
+            "--sync-to-drive",
+            "--cpu-micro-smoke",
+            "--micro-steps",
+            "1",
+        ],
+    )
+    assert train_sha.exit_code == 0, train_sha.output
+    sha_manifest = RunManifest.model_validate_json(
+        (work_sha / "run_manifest.json").read_text(encoding="utf-8")
+    )
+    assert sha_manifest.dataset_manifest_sha256 == explicit_sha
+
+    export_with_sha = runner.invoke(
+        app,
+        [
+            "export",
+            "--export-config",
+            str(CONFIGS_DIR / "export" / "export_v1.yaml"),
+            "--dataset-sha256",
+            explicit_sha,
+            "--drive-dir",
+            str(drive_root_sha),
+            "--work-dir",
+            str(tmp_path / "work_exp_sha"),
+            "--base-model-dir",
+            str(base_dir),
+            "--merge-only",
+            "--host-ram-gb",
+            "128.0",
+            "--gpu-vram-gb",
+            "96.0",
+            "--temp-disk-free-gb",
+            "200.0",
+            "--drive-free-gb",
+            "200.0",
+        ],
+    )
+    assert export_with_sha.exit_code == 0, export_with_sha.output
+    assert json.loads(export_with_sha.output)["status"] == "merged_only"
 
 

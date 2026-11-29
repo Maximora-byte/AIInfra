@@ -60,7 +60,11 @@ STAGE_CONFIG = "configs/stages/sft_smoke.yaml"  # @param ["configs/stages/sft_sm
 WORK_DIR = "/content/work"  # @param {type:"string"}
 DRIVE_MOUNT_PATH = "/content/drive"  # @param {type:"string"}
 DRIVE_ROOT = "/content/drive/MyDrive/AIInfra"  # @param {type:"string"}
-ACTION = "train"  # @param ["preflight", "train", "eval", "export"]""",
+ACTION = "train"  # @param ["preflight", "train", "eval", "export"]
+EXPORT_CONFIG = "configs/export/export_v1.yaml"  # @param {type:"string"}
+BASE_MODEL_DIR = ""  # @param {type:"string"}
+LLAMA_CPP_DIR = ""  # @param {type:"string"}
+EXPORT_DRY_RUN = True  # @param {type:"boolean"}""",
         ),
         _code_cell(
             "aiinfra-drive-mount",
@@ -161,6 +165,9 @@ subprocess.run(
 import subprocess
 import sys
 
+if ACTION not in {"preflight", "train", "eval", "export"}:
+    raise ValueError(f"Unsupported ACTION: {ACTION}")
+
 if ACTION != "preflight":
     subprocess.run(
         [
@@ -224,13 +231,13 @@ if ACTION == "train":
         ],
         check=True,
     )
-elif ACTION in {"eval", "export"}:
+elif ACTION == "eval":
     subprocess.run(
         [
             sys.executable,
             "-m",
             "aiinfra.cli",
-            ACTION,
+            "eval",
             "--model",
             MODEL_CONFIG,
             "--hardware",
@@ -244,8 +251,40 @@ elif ACTION in {"eval", "export"}:
         ],
         check=True,
     )
+elif ACTION == "export":
+    export_cmd = [
+        sys.executable,
+        "-m",
+        "aiinfra.cli",
+        "export",
+        "--model",
+        MODEL_CONFIG,
+        "--hardware",
+        HARDWARE_CONFIG,
+        "--storage",
+        STORAGE_CONFIG,
+        "--data",
+        DATA_CONFIG,
+        "--stage",
+        STAGE_CONFIG,
+        "--export-config",
+        EXPORT_CONFIG,
+        "--work-dir",
+        WORK_DIR,
+        "--drive-dir",
+        DRIVE_ROOT,
+    ]
+    if EXPORT_DRY_RUN or not BASE_MODEL_DIR.strip():
+        export_cmd.append("--dry-run-preflight")
+    else:
+        export_cmd.extend(["--base-model-dir", BASE_MODEL_DIR])
+        if LLAMA_CPP_DIR.strip():
+            export_cmd.extend(["--llama-cpp-dir", LLAMA_CPP_DIR])
+    subprocess.run(export_cmd, check=True)
+elif ACTION == "preflight":
+    print("Preflight completed; no further CLI action requested.")
 else:
-    print("Preflight completed; no further CLI action requested.")""",
+    raise ValueError(f"Unsupported ACTION: {ACTION}")""",
         ),
     ]
 

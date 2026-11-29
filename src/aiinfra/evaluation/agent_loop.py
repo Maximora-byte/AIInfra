@@ -253,6 +253,30 @@ class WorkspaceToolExecutor:
         except ValueError:
             return False
 
+    def _is_conftest_path(self, rel_path: str) -> bool:
+        try:
+            normalized = self._normalize_rel_path(rel_path)
+        except ValueError:
+            return False
+        return Path(normalized).name.lower() == "conftest.py"
+
+    def _check_write_allowed(self, tool_name: str, raw_path: str) -> ToolExecutionResult | None:
+        if self._is_protected_verifier(raw_path):
+            return ToolExecutionResult(
+                tool_name=tool_name,
+                ok=False,
+                output="",
+                error=f"Modification of protected verifier test file {raw_path!r} is forbidden",
+            )
+        if self._is_conftest_path(raw_path):
+            return ToolExecutionResult(
+                tool_name=tool_name,
+                ok=False,
+                output="",
+                error=f"Modification or creation of pytest conftest file {raw_path!r} is forbidden",
+            )
+        return None
+
     def _execute_pytest(self, test_target: str | None) -> tuple[bool, str]:
         if test_target is not None:
             resolved_target = self._resolve_inside_workspace(test_target)
@@ -261,7 +285,7 @@ class WorkspaceToolExecutor:
             rel_target = None
 
         if self.sandbox is not None:
-            cmd = ["pytest", "-q", "-p", "no:cacheprovider"]
+            cmd = ["pytest", "-q", "-p", "no:cacheprovider", "--noconftest"]
             if rel_target:
                 cmd.append(rel_target)
             res = self.sandbox.run(self.workspace_dir, cmd)
@@ -326,13 +350,9 @@ class WorkspaceToolExecutor:
                         output="",
                         error="write_file requires string 'path' and 'content'",
                     )
-                if self._is_protected_verifier(raw_path):
-                    return ToolExecutionResult(
-                        tool_name=name,
-                        ok=False,
-                        output="",
-                        error=f"Modification of protected verifier test file {raw_path!r} is forbidden",
-                    )
+                blocked = self._check_write_allowed(name, raw_path)
+                if blocked is not None:
+                    return blocked
                 target = self._resolve_inside_workspace(raw_path)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(content, encoding="utf-8")
@@ -347,13 +367,9 @@ class WorkspaceToolExecutor:
                     return ToolExecutionResult(
                         tool_name=name, ok=False, output="", error="apply_patch requires 'path'"
                     )
-                if self._is_protected_verifier(raw_path):
-                    return ToolExecutionResult(
-                        tool_name=name,
-                        ok=False,
-                        output="",
-                        error=f"Modification of protected verifier test file {raw_path!r} is forbidden",
-                    )
+                blocked = self._check_write_allowed(name, raw_path)
+                if blocked is not None:
+                    return blocked
                 target = self._resolve_inside_workspace(raw_path)
                 if not target.exists() or not target.is_file():
                     return ToolExecutionResult(

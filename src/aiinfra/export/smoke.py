@@ -142,6 +142,16 @@ def _check_vision_regression(
             case_results.append({"case_id": case_id, "passed": False, "error": str(exc)})
             continue
 
+        if not isinstance(output, str):
+            case_results.append(
+                {
+                    "case_id": case_id,
+                    "passed": False,
+                    "error": f"Vision runner returned non-str output: {type(output).__name__}",
+                }
+            )
+            continue
+
         missing = [sub for sub in expected_substrings if sub not in output]
         ok = bool(expected_substrings) and not missing
         if ok:

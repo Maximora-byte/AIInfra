@@ -41,9 +41,9 @@ def _validate_sha256_hex(value: str, field_name: str = "template_sha256") -> str
 
 
 class _StrictModel(BaseModel):
-    """Base schema rejecting unknown YAML/config keys."""
+    """Base schema rejecting unknown YAML/config keys and non-finite floats."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
 class ModelConfig(_StrictModel):

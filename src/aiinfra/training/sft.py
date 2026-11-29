@@ -427,6 +427,7 @@ def run_cpu_micro_sft(
     resume_from: Path | None = None,
     on_checkpoint_saved: Callable[[Path, int], None] | None = None,
     stop_at_step: int | None = None,
+    dataset_manifest_sha256: str | None = None,
 ) -> SftRunResult:
     """Run a deterministic CPU PyTorch micro-SFT loop with full resumable state equivalence."""
     _validate_sft_stage_config(config)
@@ -540,6 +541,7 @@ def run_cpu_micro_sft(
         trainable_param_count=trainable_count,
         total_param_count=total_count,
         verification_level="cpu_micro_test",
+        dataset_manifest_sha256=dataset_manifest_sha256,
     )
     manifest_path = write_run_manifest(manifest, work_path / "run_manifest.json")
 
@@ -595,6 +597,7 @@ def run_sft(
     resume_from: Path | None = None,
     on_checkpoint_saved: Callable[[Path, int], None] | None = None,
     backend: TrainingBackend | None = None,
+    dataset_manifest_sha256: str | None = None,
 ) -> SftRunResult:
     """Execute resumable SFT via TRL SFTTrainer using ONLY pre-tokenized examples + collator."""
     _validate_sft_stage_config(config)
@@ -701,6 +704,7 @@ def run_sft(
         trainable_param_count=param_report.trainable_param_count,
         total_param_count=param_report.total_param_count,
         verification_level=verification_level,
+        dataset_manifest_sha256=dataset_manifest_sha256,
     )
     manifest_path = write_run_manifest(manifest, work_path / "run_manifest.json")
 

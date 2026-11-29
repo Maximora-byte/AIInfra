@@ -624,7 +624,9 @@ def preflight_cmd(
     hardware: Path = typer.Option(_DEFAULT_HARDWARE, "--hardware", help="HardwareConfig YAML path."),
     storage: Path = typer.Option(_DEFAULT_STORAGE, "--storage", help="StorageConfig YAML path."),
     eval_cfg: Path | None = typer.Option(_DEFAULT_EVAL, "--eval", help="Optional EvalConfig YAML path."),
-    export_cfg: Path | None = typer.Option(_DEFAULT_EXPORT, "--export", help="Optional ExportConfig YAML path."),
+    export_cfg: Path | None = typer.Option(
+        _DEFAULT_EXPORT, "--export", "--export-config", help="Optional ExportConfig YAML path."
+    ),
     output_dir: Path | None = typer.Option(
         None,
         "--output-dir",
@@ -846,6 +848,12 @@ def train_cmd(
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Pre-prepared data directory with train.jsonl."),
     fixture_dir: Path | None = typer.Option(None, "--fixture-dir", help="Optional local fixture directory."),
     drive_run_dir: Path | None = typer.Option(None, "--drive-run-dir", help="Drive checkpoint directory override."),
+    dataset_manifest: Path | None = typer.Option(
+        None, "--dataset-manifest", help="Optional dataset_manifest.json path for SHA256 binding."
+    ),
+    dataset_sha256: str | None = typer.Option(
+        None, "--dataset-sha256", help="Explicit dataset SHA256 override."
+    ),
     resume: bool = typer.Option(
         False, "--resume", help="Restore latest verified checkpoint from Drive before training if available."
     ),
@@ -919,8 +927,16 @@ def train_cmd(
             typer.echo(f"Hardware/storage guard failed: {exc}", err=True)
             raise typer.Exit(code=1) from exc
 
-    config_sha256 = _compute_config_sha256(run_cfg)
-    dataset_sha256 = _resolve_dataset_sha256(run_cfg)
+    try:
+        config_sha256 = _compute_config_sha256(run_cfg)
+        resolved_dataset_sha256 = _resolve_dataset_sha256(
+            run_cfg,
+            dataset_manifest_path=dataset_manifest,
+            explicit_sha256=dataset_sha256,
+        )
+    except Exception as exc:
+        typer.echo(f"Failed resolving config/dataset SHA256: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
     resolved_resume: Path | None = None
     if resume_from is not None:
@@ -935,7 +951,7 @@ def train_cmd(
             drive_run_dir=resolved_drive_run,
             expected_base_revision=run_cfg.model.revision,
             expected_config_sha256=config_sha256,
-            expected_dataset_sha256=dataset_sha256,
+            expected_dataset_sha256=resolved_dataset_sha256,
         )
 
     cached_backend: _CachedTrainingBackend | None = None
@@ -994,7 +1010,7 @@ def train_cmd(
                 base_repo_id=run_cfg.model.repo_id,
                 base_revision=run_cfg.model.revision,
                 config_sha256=config_sha256,
-                dataset_sha256=dataset_sha256,
+                dataset_sha256=resolved_dataset_sha256,
                 step=step,
             )
 
@@ -1011,6 +1027,7 @@ def train_cmd(
                 save_every_steps=micro_steps,
                 resume_from=resolved_resume,
                 on_checkpoint_saved=_on_ckpt_saved if sync_to_drive else None,
+                dataset_manifest_sha256=resolved_dataset_sha256,
             )
         else:
             result = run_sft(
@@ -1022,12 +1039,38 @@ def train_cmd(
                 resume_from=resolved_resume,
                 on_checkpoint_saved=_on_ckpt_saved if sync_to_drive else None,
                 backend=cached_backend,
+                dataset_manifest_sha256=resolved_dataset_sha256,
             )
     except Exception as exc:
         typer.echo(f"Training failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
     typer.echo(result.model_dump_json(indent=2))
+
+
+def _format_sync_status_json(
+    *,
+    status: str,
+    step: int,
+    snapshot_path: Path,
+    drive_run_dir: Path,
+    base_revision: str,
+    config_sha256: str,
+    dataset_sha256: str,
+) -> str:
+    return json.dumps(
+        {
+            "status": status,
+            "step": step,
+            "checkpoint_dir": str(snapshot_path),
+            "snapshot_path": str(snapshot_path),
+            "latest_verified": str(drive_run_dir / LATEST_VERIFIED_FILENAME),
+            "base_revision": base_revision,
+            "config_sha256": config_sha256,
+            "dataset_sha256": dataset_sha256,
+        },
+        indent=2,
+    )
 
 
 @app.command("sync")
@@ -1083,11 +1126,53 @@ def sync_cmd(
         )
         resolved_work = work_dir or _default_work_dir(run_cfg)
         resolved_drive_run = drive_run_dir or _default_drive_run_dir(run_cfg)
-        resolved_ckpt = (
-            local_ckpt_dir
-            if local_ckpt_dir is not None
-            else _find_latest_checkpoint_dir(resolved_work / "checkpoints")
-        )
+        if local_ckpt_dir is not None:
+            resolved_ckpt = local_ckpt_dir
+        else:
+            try:
+                resolved_ckpt = _find_latest_checkpoint_dir(resolved_work / "checkpoints")
+            except FileNotFoundError:
+                if not skip_if_verified:
+                    raise
+                verified_path: Path | None = None
+                if step is not None:
+                    candidate = resolved_drive_run / f"checkpoint-{step}"
+                    if (
+                        _verify_drive_snapshot(
+                            candidate,
+                            expected_base_revision=run_cfg.model.revision,
+                            expected_config_sha256=cfg_sha,
+                            expected_dataset_sha256=ds_sha,
+                        )
+                        is not None
+                    ):
+                        verified_path = candidate
+                else:
+                    verified_path = resolve_and_verify_checkpoint(
+                        drive_run_dir=resolved_drive_run,
+                        expected_base_revision=run_cfg.model.revision,
+                        expected_config_sha256=cfg_sha,
+                        expected_dataset_sha256=ds_sha,
+                    )
+                if verified_path is None:
+                    raise CheckpointVerificationError(
+                        f"No local checkpoint-* under {resolved_work / 'checkpoints'} and no valid "
+                        f"verified Drive snapshot under {resolved_drive_run}"
+                    )
+                verified_step = _resolve_checkpoint_step(verified_path, step)
+                typer.echo(
+                    _format_sync_status_json(
+                        status="already_verified",
+                        step=verified_step,
+                        snapshot_path=verified_path,
+                        drive_run_dir=resolved_drive_run,
+                        base_revision=run_cfg.model.revision,
+                        config_sha256=cfg_sha,
+                        dataset_sha256=ds_sha,
+                    )
+                )
+                return
+
         resolved_step = _resolve_checkpoint_step(resolved_ckpt, step)
         existing_snapshot = resolved_drive_run / f"checkpoint-{resolved_step}"
 
@@ -1100,17 +1185,14 @@ def sync_cmd(
             )
             if verified_meta is not None:
                 typer.echo(
-                    json.dumps(
-                        {
-                            "status": "already_verified",
-                            "step": resolved_step,
-                            "snapshot_path": str(existing_snapshot),
-                            "latest_verified": str(resolved_drive_run / LATEST_VERIFIED_FILENAME),
-                            "base_revision": run_cfg.model.revision,
-                            "config_sha256": cfg_sha,
-                            "dataset_sha256": ds_sha,
-                        },
-                        indent=2,
+                    _format_sync_status_json(
+                        status="already_verified",
+                        step=resolved_step,
+                        snapshot_path=existing_snapshot,
+                        drive_run_dir=resolved_drive_run,
+                        base_revision=run_cfg.model.revision,
+                        config_sha256=cfg_sha,
+                        dataset_sha256=ds_sha,
                     )
                 )
                 return
@@ -1129,17 +1211,14 @@ def sync_cmd(
         raise typer.Exit(code=1) from exc
 
     typer.echo(
-        json.dumps(
-            {
-                "status": "synced",
-                "step": resolved_step,
-                "snapshot_path": str(snapshot_path),
-                "latest_verified": str(resolved_drive_run / LATEST_VERIFIED_FILENAME),
-                "base_revision": run_cfg.model.revision,
-                "config_sha256": cfg_sha,
-                "dataset_sha256": ds_sha,
-            },
-            indent=2,
+        _format_sync_status_json(
+            status="synced",
+            step=resolved_step,
+            snapshot_path=snapshot_path,
+            drive_run_dir=resolved_drive_run,
+            base_revision=run_cfg.model.revision,
+            config_sha256=cfg_sha,
+            dataset_sha256=ds_sha,
         )
     )
 
@@ -1351,7 +1430,15 @@ def export_cmd(
     storage: Path = typer.Option(_DEFAULT_STORAGE, "--storage", help="StorageConfig YAML path."),
     data: Path = typer.Option(_DEFAULT_DATA, "--data", help="DataMixConfig YAML path."),
     stage: Path = typer.Option(_DEFAULT_STAGE, "--stage", help="StageConfig YAML path."),
-    export_cfg: Path = typer.Option(_DEFAULT_EXPORT, "--export", help="ExportConfig YAML path."),
+    export_cfg: Path = typer.Option(
+        _DEFAULT_EXPORT, "--export", "--export-config", help="ExportConfig YAML path."
+    ),
+    dataset_manifest: Path | None = typer.Option(
+        None, "--dataset-manifest", help="Optional dataset_manifest.json path for SHA256 verification."
+    ),
+    dataset_sha256: str | None = typer.Option(
+        None, "--dataset-sha256", help="Explicit dataset SHA256 override."
+    ),
     dry_run_preflight: bool = typer.Option(
         False,
         "--dry-run-preflight",
@@ -1399,6 +1486,11 @@ def export_cmd(
         )
         assert run_cfg.export is not None
         cfg_export = run_cfg.export
+        resolved_dataset_sha256 = _resolve_dataset_sha256(
+            run_cfg,
+            dataset_manifest_path=dataset_manifest,
+            explicit_sha256=dataset_sha256,
+        )
     except Exception as exc:
         typer.echo(f"Failed loading export RunConfig: {exc}", err=True)
         raise typer.Exit(code=1) from exc
@@ -1465,7 +1557,7 @@ def export_cmd(
             drive_run_dir=resolved_drive / "checkpoints" / run_cfg.stage.run_name,
             expected_base_revision=run_cfg.model.revision,
             expected_config_sha256=_compute_config_sha256(run_cfg),
-            expected_dataset_sha256=_resolve_dataset_sha256(run_cfg),
+            expected_dataset_sha256=resolved_dataset_sha256,
         )
     if resolved_adapter is None or base_model_dir is None:
         typer.echo(

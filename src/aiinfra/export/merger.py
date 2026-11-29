@@ -296,7 +296,18 @@ def _real_peft_merge(base_model_dir: Path, adapter_dir: Path, output_dir: Path) 
     except ImportError:
         pass
 
-    base_model = auto_cls.from_pretrained(str(base_model_dir), torch_dtype="auto")
+    try:
+        base_model = auto_cls.from_pretrained(
+            str(base_model_dir),
+            dtype="auto",
+            low_cpu_mem_usage=True,
+        )
+    except TypeError:
+        base_model = auto_cls.from_pretrained(
+            str(base_model_dir),
+            torch_dtype="auto",
+            low_cpu_mem_usage=True,
+        )
     peft_model = PeftModel.from_pretrained(base_model, str(adapter_dir))
     merged_model = peft_model.merge_and_unload()
     merged_model.save_pretrained(str(output_dir), safe_serialization=True)

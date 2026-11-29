@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
+import sys
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -585,3 +588,110 @@ def test_mock_smoke_never_produces_verified_real_load_status_while_real_load_doe
     )
     assert inconsistent_report.capability_verification["text_chat"] == "failed"
     assert inconsistent_report.verified is False
+
+
+def test_real_peft_merge_passes_low_cpu_mem_usage_and_falls_back_from_dtype_to_torch_dtype(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_dir = _create_merged_multimodal_fixture(
+        tmp_path / "base_model",
+        include_vision_weights=True,
+        use_single_safetensors=True,
+    )
+    adapter_dir = tmp_path / "adapter"
+    adapter_dir.mkdir()
+    (adapter_dir / "adapter_config.json").write_text('{"peft_type":"LORA"}', encoding="utf-8")
+
+    def _run_mocked_merge(
+        *,
+        pre_v5_transformers: bool,
+        out_dir: Path,
+    ) -> list[dict[str, Any]]:
+        load_calls: list[dict[str, Any]] = []
+
+        class _FakeMergedModel:
+            def save_pretrained(self, save_directory: str, *, safe_serialization: bool = False) -> None:
+                assert safe_serialization is True
+                dest = Path(save_directory)
+                dest.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(base_dir / "config.json", dest / "config.json")
+                shutil.copy2(base_dir / "model.safetensors", dest / "model.safetensors")
+
+        class _FakePeftLoaded:
+            def merge_and_unload(self) -> _FakeMergedModel:
+                return _FakeMergedModel()
+
+        class _FakeAutoModel:
+            @classmethod
+            def from_pretrained(cls, model_path: str, **kwargs: Any) -> str:
+                assert model_path == str(base_dir)
+                load_calls.append(dict(kwargs))
+                if pre_v5_transformers and "dtype" in kwargs:
+                    raise TypeError("from_pretrained() got an unexpected keyword argument 'dtype'")
+                return "fake-base-model"
+
+        class _FakeProcessor:
+            @classmethod
+            def from_pretrained(cls, model_path: str) -> _FakeProcessor:
+                assert model_path == str(base_dir)
+                return cls()
+
+            def save_pretrained(self, save_directory: str) -> None:
+                dest = Path(save_directory)
+                shutil.copy2(base_dir / "preprocessor_config.json", dest / "preprocessor_config.json")
+                shutil.copy2(base_dir / "tokenizer_config.json", dest / "tokenizer_config.json")
+
+        class _FakePeftModel:
+            @classmethod
+            def from_pretrained(cls, base_model: Any, adapter_path: str) -> _FakePeftLoaded:
+                assert base_model == "fake-base-model"
+                assert adapter_path == str(adapter_dir)
+                return _FakePeftLoaded()
+
+        fake_transformers = ModuleType("transformers")
+        fake_transformers.AutoModelForCausalLM = _FakeAutoModel  # type: ignore[attr-defined]
+        fake_transformers.AutoModelForImageTextToText = _FakeAutoModel  # type: ignore[attr-defined]
+        fake_transformers.AutoProcessor = _FakeProcessor  # type: ignore[attr-defined]
+
+        fake_peft = ModuleType("peft")
+        fake_peft.PeftModel = _FakePeftModel  # type: ignore[attr-defined]
+
+        monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+        monkeypatch.setitem(sys.modules, "peft", fake_peft)
+
+        verified = merge_lora_preserving_multimodal(base_dir, adapter_dir, out_dir)
+        assert verified.vision_tensor_count == 2
+        assert verified.processor_preserved is True
+        return load_calls
+
+    v5_calls = _run_mocked_merge(pre_v5_transformers=False, out_dir=tmp_path / "merged_v5")
+    assert v5_calls == [{"dtype": "auto", "low_cpu_mem_usage": True}]
+
+    pre_v5_calls = _run_mocked_merge(pre_v5_transformers=True, out_dir=tmp_path / "merged_pre_v5")
+    assert pre_v5_calls == [
+        {"dtype": "auto", "low_cpu_mem_usage": True},
+        {"torch_dtype": "auto", "low_cpu_mem_usage": True},
+    ]
+
+
+def test_vision_smoke_records_clean_failure_on_non_string_runner_output() -> None:
+    smoke = run_post_export_smoke(
+        text_runner=lambda prompt: (
+            "<think>inspect</think><tool_call><function=read_file><parameter=path>README.md</parameter></function></tool_call>"
+            if "tool" in prompt.lower()
+            else "<think>reasoning</think>4"
+        ),
+        vision_runner=lambda _img, _prompt: None,  # type: ignore[arg-type, return-value]
+        vision_manifest=VISION_MANIFEST,
+        is_real_artifact_load=True,
+    )
+    assert smoke.text_passed is True
+    assert smoke.tool_call_passed is True
+    assert smoke.vision_passed is False
+    assert smoke.capability_verification["vision_mmproj"] == "failed"
+    assert smoke.details["vision"]["vision_cases_passed"] == 0
+    assert len(smoke.details["vision"]["cases"]) == 3
+    assert all(
+        case["passed"] is False and "non-str" in case["error"].lower()
+        for case in smoke.details["vision"]["cases"]
+    )

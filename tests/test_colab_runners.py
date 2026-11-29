@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -474,6 +475,7 @@ def test_cli_launcher_uses_official_drivemount_and_single_shot_new() -> None:
 
 def test_generated_notebook_matches_committed_notebook_and_calls_aiinfra_cli(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert COMMITTED_NOTEBOOK.is_file(), f"Missing committed notebook: {COMMITTED_NOTEBOOK}"
     generated_path = generate_colab_notebook(tmp_path / "colab_runner.ipynb")
@@ -510,6 +512,81 @@ def test_generated_notebook_matches_committed_notebook_and_calls_aiinfra_cli(
         "optimizer.step()",
     ):
         assert forbidden_training_code not in all_source
+
+    # Verify Cell 1 export parameters and Cell 5 dispatch logic (export dry-run, real export, preflight, unknown ACTION).
+    cell1_src = "".join(nb_dict["cells"][1]["source"])
+    for expected_param in ("EXPORT_CONFIG", "BASE_MODEL_DIR", "LLAMA_CPP_DIR", "EXPORT_DRY_RUN"):
+        assert expected_param in cell1_src
+
+    cell5_src = "".join(nb_dict["cells"][5]["source"])
+    assert "elif ACTION == \"preflight\":" in cell5_src
+    assert 'raise ValueError(f"Unsupported ACTION: {ACTION}")' in cell5_src
+
+    def _run_cell5(overrides: dict[str, object]) -> list[list[str]]:
+        recorded: list[list[str]] = []
+
+        def _fake_subprocess_run(cmd: list[str], *, check: bool = False) -> SimpleNamespace:
+            assert check is True
+            recorded.append(list(cmd))
+            return SimpleNamespace(returncode=0)
+
+        monkeypatch.setattr(subprocess, "run", _fake_subprocess_run)
+        ns: dict[str, object] = {
+            "MODEL_CONFIG": "configs/models/qwen38_27b_official.yaml",
+            "HARDWARE_CONFIG": "configs/hardware/g4_96gb_bf16.yaml",
+            "STORAGE_CONFIG": "configs/storage/drive_primary.yaml",
+            "DATA_CONFIG": "configs/data/sft_short_compare.yaml",
+            "STAGE_CONFIG": "configs/stages/sft_smoke.yaml",
+            "WORK_DIR": "/content/work",
+            "DRIVE_ROOT": "/content/drive/MyDrive/AIInfra",
+            "EXPORT_CONFIG": "configs/export/export_v1.yaml",
+            "BASE_MODEL_DIR": "",
+            "LLAMA_CPP_DIR": "",
+            "EXPORT_DRY_RUN": True,
+            "ACTION": "preflight",
+        }
+        ns.update(overrides)
+        exec(compile(cell5_src, "cell5", "exec"), ns)
+        return recorded
+
+    # Execute dry-run export (EXPORT_DRY_RUN=True)
+    dry_cmds = _run_cell5({"ACTION": "export", "EXPORT_DRY_RUN": True, "BASE_MODEL_DIR": "/tmp/base"})
+    assert len(dry_cmds) == 2
+    assert dry_cmds[0][3] == "restore"
+    assert dry_cmds[1][:4] == [sys.executable, "-m", "aiinfra.cli", "export"]
+    assert "--export-config" in dry_cmds[1]
+    assert "--work-dir" in dry_cmds[1]
+    assert "--drive-dir" in dry_cmds[1]
+    assert "--dry-run-preflight" in dry_cmds[1]
+    assert "--base-model-dir" not in dry_cmds[1]
+
+    # Empty BASE_MODEL_DIR forces --dry-run-preflight even if EXPORT_DRY_RUN=False
+    empty_base_cmds = _run_cell5({"ACTION": "export", "EXPORT_DRY_RUN": False, "BASE_MODEL_DIR": ""})
+    assert "--dry-run-preflight" in empty_base_cmds[1]
+    assert "--base-model-dir" not in empty_base_cmds[1]
+
+    # Non-dry-run export with BASE_MODEL_DIR + LLAMA_CPP_DIR
+    real_export_cmds = _run_cell5(
+        {
+            "ACTION": "export",
+            "EXPORT_DRY_RUN": False,
+            "BASE_MODEL_DIR": "/content/base_27b",
+            "LLAMA_CPP_DIR": "/content/llama.cpp",
+        }
+    )
+    assert "--dry-run-preflight" not in real_export_cmds[1]
+    assert "--base-model-dir" in real_export_cmds[1]
+    assert "/content/base_27b" in real_export_cmds[1]
+    assert "--llama-cpp-dir" in real_export_cmds[1]
+    assert "/content/llama.cpp" in real_export_cmds[1]
+
+    # Preflight skips restore and runs no extra CLI commands
+    preflight_cmds = _run_cell5({"ACTION": "preflight"})
+    assert preflight_cmds == []
+
+    # Unknown ACTION raises ValueError before calling restore
+    with pytest.raises(ValueError, match="Unsupported ACTION: invalid_action"):
+        _run_cell5({"ACTION": "invalid_action"})
 
 
 def test_real_sft_checkpoint_roundtrip_via_drive_sync_and_stale_pointer_recovery(

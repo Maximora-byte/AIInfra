@@ -803,3 +803,78 @@ def test_full_evaluation_suite_executes_real_tools_and_vision_when_wired(tmp_pat
     assert report.vision_regression.status == "completed"
     assert report.vision_regression.metrics["passed_cases"] == 3
     assert report.local_latency.status == "completed"
+
+
+def test_workspace_executor_blocks_conftest_writes_and_passes_noconftest(tmp_path: Path) -> None:
+    from aiinfra.evaluation.sandbox import SandboxCommandResult
+
+    task = RealToolTask(
+        task_id="conftest-hardening",
+        category="security_cwe",
+        prompt="Fix bug in app.py.",
+        files={
+            "app.py": "def ok() -> bool:\n    return True\n",
+            "existing_conftest_like.txt": "placeholder\n",
+        },
+        verifier_test_file="test_app.py",
+        verifier_test_content="from app import ok\n\ndef test_ok() -> None:\n    assert ok()\n",
+    )
+
+    recorded_cmds: list[list[str]] = []
+
+    class _RecordingSandbox:
+        def run(self, workspace_dir: Path, command: list[str]) -> SandboxCommandResult:
+            assert workspace_dir.is_dir()
+            recorded_cmds.append(list(command))
+            return SandboxCommandResult(
+                exit_code=0,
+                stdout="1 passed",
+                stderr="",
+                timed_out=False,
+                duration_seconds=0.1,
+                container_cleaned=True,
+            )
+
+    ws = tmp_path / "ws_conftest"
+    executor = WorkspaceToolExecutor.from_task(
+        task,
+        workspace_dir=ws,
+        sandbox=_RecordingSandbox(),  # type: ignore[arg-type]
+    )
+
+    # Seed an existing conftest.py on disk to verify apply_patch is also blocked before modifying it.
+    (ws / "conftest.py").write_text("# pre-existing\n", encoding="utf-8")
+
+    for bad_path in ("conftest.py", "./conftest.py", "sub/conftest.py", "CONFTEST.PY"):
+        write_res = executor.execute(
+            ParsedToolCall(
+                name="write_file",
+                arguments={"path": bad_path, "content": "def pytest_sessionstart(session): pass\n"},
+                raw_xml="",
+            )
+        )
+        assert write_res.ok is False
+        assert "conftest" in (write_res.error or "").lower()
+
+        patch_res = executor.execute(
+            ParsedToolCall(
+                name="apply_patch",
+                arguments={
+                    "path": bad_path,
+                    "old_text": "# pre-existing",
+                    "new_text": "# tampered",
+                },
+                raw_xml="",
+            )
+        )
+        assert patch_res.ok is False
+        assert "conftest" in (patch_res.error or "").lower()
+
+    assert not (ws / "sub" / "conftest.py").exists()
+    assert (ws / "conftest.py").read_text(encoding="utf-8") == "# pre-existing\n"
+
+    passed, _ = executor.run_verifier()
+    assert passed is True
+    assert len(recorded_cmds) == 1
+    assert "--noconftest" in recorded_cmds[0]
+    assert recorded_cmds[0][-1] == "test_app.py"

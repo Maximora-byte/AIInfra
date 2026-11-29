@@ -18,6 +18,7 @@ from aiinfra.config_schema import (
     LocalGgufProfilesConfig,
     ModelConfig,
     RunConfig,
+    ShortCompareRules,
     StageConfig,
     StorageConfig,
     load_run_config,
@@ -410,3 +411,24 @@ def test_schema_boundary_validations() -> None:
 
     with pytest.raises(ValidationError):
         ColabTrainPinsConfig(python_version="3.12", packages={"unsloth": "  "})
+
+
+@pytest.mark.parametrize("bad_float", [float("inf"), float("-inf"), float("nan")])
+def test_strict_model_rejects_non_finite_floats(bad_float: float) -> None:
+    with pytest.raises(ValidationError):
+        JudgeConfig(
+            enabled=True,
+            provider="openai",
+            model="gpt-5-mini",
+            max_budget_usd=bad_float,
+        )
+
+    with pytest.raises(ValidationError):
+        ShortCompareRules(
+            identical_eval_suite="configs/eval/eval_v1.yaml",
+            max_train_samples=1500,
+            max_token_budget=2_000_000,
+            max_eval_new_tokens=1024,
+            seed=42,
+            weights={"security_code": bad_float},
+        )
