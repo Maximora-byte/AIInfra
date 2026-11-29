@@ -1,0 +1,8 @@
+name: "a100_80gb_bf16"
+gpu_type: "A100-80GB"
+precision: "bf16"
+min_vram_gb: 78.0
+min_host_ram_gb: 64.0
+min_temp_disk_gb: 150.0
+experimental: false
+max_seq_length_cap: 8192

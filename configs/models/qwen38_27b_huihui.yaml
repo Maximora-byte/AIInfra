@@ -1,0 +1,9 @@
+name: "qwen38_27b_huihui"
+repo_id: "huihui-ai/Huihui-Qwen3.8-27B-abliterated"
+# Placeholder 40-char SHA pending online HF revision resolution.
+revision: "1111111111111111111111111111111111111111"
+revision_verified: false
+template_source: "huihui-ai/Huihui-Qwen3.8-27B-abliterated@pending:chat_template.jinja"
+# Placeholder SHA256 pending live template file verification during online fetch.
+template_sha256: "2222222222222222222222222222222222222222222222222222222222222222"
+backend: "unsloth"

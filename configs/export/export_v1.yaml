@@ -1,0 +1,12 @@
+preserve_vision_in_merged: true
+export_mmproj: true
+gguf_quants:
+  - "Q4_K_M"
+  - "IQ3_M"
+cleanup_intermediates: true
+min_host_ram_gb: 96.0
+base_cache_gb: 54.0
+merged_bf16_gb: 54.0
+f16_gguf_gb: 54.0
+quant_gb_each: 16.0
+mmproj_gb: 2.0

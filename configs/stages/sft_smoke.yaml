@@ -1,0 +1,15 @@
+stage: "sft"
+enabled: true
+run_name: "sft_smoke"
+max_seq_length: 4096
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 4
+learning_rate: 2.0e-5
+num_train_epochs: 1.0
+max_steps: 20
+save_steps: 10
+save_only_model: false
+lora_r: 32
+lora_alpha: 32
+lora_dropout: 0.0
+short_compare_rules: null

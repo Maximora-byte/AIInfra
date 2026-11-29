@@ -1,0 +1,8 @@
+name: "a100_40gb_qlora"
+gpu_type: "A100-40GB"
+precision: "4bit"
+min_vram_gb: 38.0
+min_host_ram_gb: 48.0
+min_temp_disk_gb: 120.0
+experimental: true
+max_seq_length_cap: 4096

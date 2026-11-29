@@ -1,0 +1,8 @@
+name: "qwen38_27b_official"
+repo_id: "Qwen/Qwen3.8-27B"
+revision: "f8da4afee6ecfe80f98795d2685d1569a5a74a57"
+revision_verified: true
+template_source: "Qwen/Qwen3.8-27B@f8da4afee6ecfe80f98795d2685d1569a5a74a57:chat_template.jinja"
+# Placeholder SHA256 pending live template file verification during online fetch.
+template_sha256: "1111111111111111111111111111111111111111111111111111111111111111"
+backend: "unsloth"

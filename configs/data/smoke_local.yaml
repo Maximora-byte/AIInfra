@@ -1,0 +1,50 @@
+name: "smoke_local"
+min_thinking_ratio: 0.70
+overlength_drop_warn_threshold: 0.30
+val_ratio: 0.1
+test_ratio: 0.1
+seed: 42
+sources:
+  - name: "smoke_security_code"
+    repo_id: "local/smoke-security-code"
+    revision: "aaaaaaa111111111111111111111111111111111"
+    revision_verified: false
+    domain: "security_code"
+    usage: "train"
+    group_key: "group_id"
+    field_mapping: {}
+    weight: 1.0
+    max_samples: 10
+
+  - name: "smoke_coding"
+    repo_id: "local/smoke-coding"
+    revision: "bbbbbbb222222222222222222222222222222222"
+    revision_verified: false
+    domain: "coding"
+    usage: "train"
+    group_key: "group_id"
+    field_mapping: {}
+    weight: 1.0
+    max_samples: 10
+
+  - name: "smoke_agent_tool"
+    repo_id: "local/smoke-agent-tool"
+    revision: "ccccccc333333333333333333333333333333333"
+    revision_verified: false
+    domain: "agent_tool"
+    usage: "train"
+    group_key: "group_id"
+    field_mapping: {}
+    weight: 1.0
+    max_samples: 10
+
+  - name: "smoke_reasoning_anchor"
+    repo_id: "local/smoke-reasoning-anchor"
+    revision: "ddddddd444444444444444444444444444444444"
+    revision_verified: false
+    domain: "reasoning_anchor"
+    usage: "train"
+    group_key: "group_id"
+    field_mapping: {}
+    weight: 0.5
+    max_samples: 10

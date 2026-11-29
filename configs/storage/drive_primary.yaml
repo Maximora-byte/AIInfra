@@ -1,0 +1,7 @@
+drive_root: "/content/drive/MyDrive/AIInfra"
+temp_work_root: "/content/work"
+min_drive_free_gb: 100.0
+hf_publish:
+  enabled: false
+  repo_id: null
+  private: true

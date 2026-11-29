@@ -1,0 +1,11 @@
+# Separate Colab CUDA training dependency pins (not installed in local CPU uv.lock).
+python_version: "3.12"
+packages:
+  torch: "==2.14.1"
+  unsloth: "==2026.11.12"
+  unsloth_zoo: "==2026.11.12"
+  transformers: "==5.17.0"
+  trl: "==1.15.0"
+  peft: "==0.22.0"
+  accelerate: "==1.16.0"
+  datasets: "==4.8.5"

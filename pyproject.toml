@@ -1,0 +1,58 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "aiinfra"
+version = "0.1.0"
+description = "Qwen3.8-27B training, evaluation, and multimodal export infrastructure"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.7",
+    "pyyaml>=6.0",
+    "typer>=0.12",
+    "pillow>=10.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "numpy>=2.0",
+    "pytest>=8.0",
+    "torch>=2.5",
+]
+train = [
+    "transformers>=4.49",
+    "trl>=0.15",
+    "peft>=0.14",
+    "accelerate>=1.3",
+    "datasets>=3.2",
+    "safetensors>=0.4",
+    "huggingface-hub>=0.27",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aiinfra"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "docker: opt-in real Docker integration tests",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", extra = "dev" },
+]
+
+[tool.uv]
+conflicts = [
+    [
+        { extra = "dev" },
+        { extra = "train" },
+    ],
+]

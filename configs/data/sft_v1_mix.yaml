@@ -1,0 +1,57 @@
+name: "sft_v1_mix"
+min_thinking_ratio: 0.70
+overlength_drop_warn_threshold: 0.30
+val_ratio: 0.1
+test_ratio: 0.1
+seed: 42
+sources:
+  - name: "cybersec_cwe_fixes"
+    repo_id: "aiinfra-curated/cwe-audit-patches"
+    # Placeholder 40-char SHA pending online HF revision resolution via prepare-data --verify-revisions.
+    revision: "1111111111111111111111111111111111111111"
+    revision_verified: false
+    domain: "security_code"
+    usage: "train"
+    group_key: "cve_or_repo_id"
+    field_mapping:
+      prompt: "instruction"
+      response: "patch_analysis"
+    weight: 1.0
+    max_samples: null
+
+  - name: "swe_smith"
+    repo_id: "SWE-bench/SWE-smith"
+    revision: "2222222222222222222222222222222222222222"
+    revision_verified: false
+    domain: "coding"
+    usage: "train"
+    group_key: "repo"
+    field_mapping:
+      messages: "messages"
+    weight: 1.0
+    max_samples: null
+
+  - name: "toucan_1_5m"
+    repo_id: "Agent-Ark/Toucan-1.5M"
+    revision: "3333333333333333333333333333333333333333"
+    revision_verified: false
+    domain: "agent_tool"
+    usage: "train"
+    group_key: "conversation_group"
+    field_mapping:
+      messages: "messages"
+      tools: "tools"
+    weight: 1.0
+    max_samples: null
+
+  - name: "openthoughts_114k"
+    repo_id: "open-thoughts/OpenThoughts-114k"
+    revision: "4444444444444444444444444444444444444444"
+    revision_verified: false
+    domain: "reasoning_anchor"
+    usage: "train"
+    group_key: "problem_id"
+    field_mapping:
+      messages: "conversations"
+    weight: 0.5
+    max_samples: 20000

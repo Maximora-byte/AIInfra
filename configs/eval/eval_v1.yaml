@@ -1,0 +1,14 @@
+name: "eval_v1"
+seed: 42
+max_new_tokens: 1024
+run_mock_format_checks: true
+run_real_tool_tasks: true
+run_formal_benchmarks: false
+run_refusal_checks: true
+run_vision_regression: true
+judge:
+  enabled: false
+  provider: null
+  model: null
+  max_budget_usd: 0.0
+  api_key_env: "OPENAI_API_KEY"

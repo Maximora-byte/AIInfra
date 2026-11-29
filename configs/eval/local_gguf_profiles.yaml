@@ -1,0 +1,12 @@
+default_text_only:
+  name: "default_text_only"
+  load_mmproj: false
+  n_gpu_layers: 35
+  ctx_size: 8192
+  threads: 8
+optional_vision:
+  name: "optional_vision"
+  load_mmproj: true
+  n_gpu_layers: 28
+  ctx_size: 4096
+  threads: 8

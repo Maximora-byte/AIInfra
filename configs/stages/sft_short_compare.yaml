@@ -1,0 +1,26 @@
+stage: "sft"
+enabled: true
+run_name: "sft_short_compare"
+max_seq_length: 4096
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+learning_rate: 2.0e-5
+num_train_epochs: 1.0
+max_steps: 150
+save_steps: 50
+save_only_model: false
+lora_r: 32
+lora_alpha: 32
+lora_dropout: 0.0
+short_compare_rules:
+  identical_eval_suite: "configs/eval/eval_v1.yaml"
+  max_train_samples: 1500
+  max_token_budget: 2000000
+  max_eval_new_tokens: 1024
+  seed: 42
+  weights:
+    security_code: 0.25
+    coding: 0.25
+    real_tool_tasks: 0.25
+    refusal_calibration: 0.15
+    reasoning_retention: 0.10
