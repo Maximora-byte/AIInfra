@@ -1,0 +1,1520 @@
+"""Unified `aiinfra` CLI wiring config preflight, data prep, training, Drive sync/restore, eval, export, and Colab."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import typer
+
+from aiinfra.colab_runners.cli_launcher import (
+    DEFAULT_MAX_RETRIES,
+    build_colab_cli_commands,
+    build_remote_exec_stdin,
+)
+from aiinfra.colab_runners.drive_sync import (
+    LATEST_VERIFIED_FILENAME,
+    CheckpointVerificationError,
+    _verify_drive_snapshot,
+    resolve_and_verify_checkpoint,
+    sync_checkpoint_to_drive,
+)
+from aiinfra.colab_runners.hardware import (
+    HardwareMismatchError,
+    probe_hardware,
+    validate_hardware_against_profile,
+)
+from aiinfra.colab_runners.notebook_gen import (
+    build_colab_notebook_dict,
+    generate_colab_notebook,
+)
+from aiinfra.config_schema import (
+    ColabTrainPinsConfig,
+    DataMixConfig,
+    EvalConfig,
+    ExportConfig,
+    HardwareConfig,
+    LocalGgufProfilesConfig,
+    ModelConfig,
+    RunConfig,
+    StageConfig,
+    StorageConfig,
+    load_run_config,
+    load_yaml_model,
+)
+from aiinfra.data_pipeline.loaders import generate_local_smoke_samples, load_source_samples
+from aiinfra.data_pipeline.processor import build_datasets, check_split_leakage
+from aiinfra.data_pipeline.schema import CanonicalSample
+from aiinfra.evaluation.compare import ModelEvalSnapshot, select_winning_base
+from aiinfra.evaluation.runner import run_evaluation_suite
+from aiinfra.export.gguf import UnsupportedExportError, export_gguf_and_mmproj
+from aiinfra.export.merger import MergeVerificationError, merge_lora_preserving_multimodal
+from aiinfra.export.preflight import (
+    ResourcePreflightError,
+    check_export_resources,
+    compute_staged_export_requirements,
+)
+from aiinfra.templates.collator import PreTokenizedSFTCollator
+from aiinfra.templates.qwen38 import (
+    OfflineQwen38Processor,
+    OfflineQwen38Tokenizer,
+    TokenizedExample,
+    extract_text_tokenizer,
+    render_qwen38_text,
+    tokenize_sample_with_labels,
+)
+from aiinfra.templates.validator import validate_sample_template
+from aiinfra.training.backends import (
+    ATTENTION_PROJECTION_NAMES,
+    DELTANET_PROJECTION_NAMES,
+    MLP_PROJECTION_NAMES,
+    build_language_lora_target_regex,
+    discover_language_lora_targets,
+    verify_trainable_parameters,
+)
+from aiinfra.training.dpo import run_dpo
+from aiinfra.training.grpo import run_grpo
+from aiinfra.training.sft import (
+    _verify_checkpoint_files_present,
+    run_cpu_micro_sft,
+    run_sft,
+)
+
+app = typer.Typer(
+    name="aiinfra",
+    no_args_is_help=True,
+    add_completion=False,
+    help="Qwen3.8-27B training, evaluation, Drive checkpointing, and multimodal export CLI.",
+)
+
+_CHECKPOINT_DIR_RE = re.compile(r"^checkpoint-(\d+)$")
+
+_DEFAULT_MODEL = Path("configs/models/qwen38_27b_official.yaml")
+_DEFAULT_HARDWARE = Path("configs/hardware/g4_96gb_bf16.yaml")
+_DEFAULT_STORAGE = Path("configs/storage/drive_primary.yaml")
+_DEFAULT_DATA = Path("configs/data/smoke_local.yaml")
+_DEFAULT_STAGE = Path("configs/stages/sft_smoke.yaml")
+_DEFAULT_EVAL = Path("configs/eval/eval_v1.yaml")
+_DEFAULT_EXPORT = Path("configs/export/export_v1.yaml")
+
+
+def _default_repo_root() -> Path:
+    candidate = Path(__file__).resolve().parents[2]
+    if (candidate / "configs").is_dir() and (candidate / "src").is_dir():
+        return candidate
+    return Path.cwd()
+
+
+def _resolve_repo_path(path: Path) -> Path:
+    if path.exists() or path.is_absolute():
+        return path
+    candidate = _default_repo_root() / path
+    if candidate.exists():
+        return candidate
+    return path
+
+
+def _canonical_json_sha256(payload: Any) -> str:
+    encoded = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _compute_config_sha256(config: RunConfig) -> str:
+    return _canonical_json_sha256(config.model_dump(mode="json"))
+
+
+def _resolve_dataset_sha256(
+    config: RunConfig,
+    dataset_manifest_path: Path | None = None,
+    explicit_sha256: str | None = None,
+) -> str:
+    if explicit_sha256 is not None:
+        cleaned = explicit_sha256.strip()
+        if not cleaned:
+            raise ValueError("--dataset-sha256 must not be empty")
+        return cleaned
+    if dataset_manifest_path is not None:
+        resolved = _resolve_repo_path(dataset_manifest_path)
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Dataset manifest not found: {resolved}")
+        return hashlib.sha256(resolved.read_bytes()).hexdigest()
+    return _canonical_json_sha256(config.data.model_dump(mode="json"))
+
+
+def _default_work_dir(config: RunConfig) -> Path:
+    return Path(config.storage.temp_work_root) / "runs" / config.stage.run_name
+
+
+def _default_drive_run_dir(config: RunConfig) -> Path:
+    return Path(config.storage.drive_root) / "checkpoints" / config.stage.run_name
+
+
+def _load_run_cfg_from_flags(
+    *,
+    model: Path,
+    hardware: Path,
+    storage: Path,
+    data: Path,
+    stage: Path,
+    eval_path: Path | None = None,
+    export_path: Path | None = None,
+) -> RunConfig:
+    return load_run_config(
+        model_path=_resolve_repo_path(model),
+        hardware_path=_resolve_repo_path(hardware),
+        storage_path=_resolve_repo_path(storage),
+        data_path=_resolve_repo_path(data),
+        stage_path=_resolve_repo_path(stage),
+        eval_path=_resolve_repo_path(eval_path) if eval_path is not None else None,
+        export_path=_resolve_repo_path(export_path) if export_path is not None else None,
+    )
+
+
+def _load_samples_for_mix(
+    data_cfg: DataMixConfig,
+    *,
+    fixture_dir: Path | None = None,
+) -> list[CanonicalSample]:
+    samples: list[CanonicalSample] = []
+    resolved_fixture = _resolve_repo_path(fixture_dir) if fixture_dir is not None else None
+    for source in data_cfg.sources:
+        samples.extend(load_source_samples(source, fixture_dir=resolved_fixture))
+    return samples
+
+
+def _load_jsonl_samples(path: Path) -> list[CanonicalSample]:
+    return [
+        CanonicalSample.model_validate_json(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def _validate_all_shipped_configs(configs_dir: Path) -> list[str]:
+    schema_by_subdir: dict[str, type[Any]] = {
+        "models": ModelConfig,
+        "hardware": HardwareConfig,
+        "storage": StorageConfig,
+        "data": DataMixConfig,
+        "stages": StageConfig,
+        "export": ExportConfig,
+    }
+    validated: list[str] = []
+    for yaml_path in sorted(configs_dir.rglob("*.yaml")):
+        rel = yaml_path.relative_to(configs_dir)
+        subdir = rel.parts[0] if len(rel.parts) > 1 else ""
+        if subdir == "eval":
+            model_cls: type[Any] = (
+                LocalGgufProfilesConfig
+                if yaml_path.name == "local_gguf_profiles.yaml"
+                else EvalConfig
+            )
+        elif subdir == "env":
+            model_cls = ColabTrainPinsConfig
+        elif subdir in schema_by_subdir:
+            model_cls = schema_by_subdir[subdir]
+        else:
+            raise ValueError(f"Unrecognized config category for {yaml_path}")
+        loaded = load_yaml_model(yaml_path, model_cls)
+        if isinstance(loaded, ColabTrainPinsConfig):
+            for required_cli_pkg in ("typer", "pydantic", "pyyaml", "pillow"):
+                if required_cli_pkg not in loaded.packages:
+                    raise ValueError(
+                        f"{yaml_path} missing CLI runtime dependency pin {required_cli_pkg!r}"
+                    )
+        validated.append(rel.as_posix())
+    return validated
+
+
+def _find_latest_checkpoint_dir(checkpoints_root: Path) -> Path:
+    if not checkpoints_root.is_dir():
+        raise FileNotFoundError(f"Checkpoints directory does not exist: {checkpoints_root}")
+    candidates: list[tuple[int, Path]] = []
+    for entry in checkpoints_root.iterdir():
+        if not entry.is_dir():
+            continue
+        match = _CHECKPOINT_DIR_RE.fullmatch(entry.name)
+        if match is not None:
+            candidates.append((int(match.group(1)), entry))
+    if not candidates:
+        raise FileNotFoundError(f"No checkpoint-<step> directories found under {checkpoints_root}")
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def _resolve_checkpoint_step(ckpt_dir: Path, explicit_step: int | None) -> int:
+    if explicit_step is not None:
+        return explicit_step
+    match = _CHECKPOINT_DIR_RE.fullmatch(ckpt_dir.name)
+    if match is not None:
+        return int(match.group(1))
+    trainer_state_path = ckpt_dir / "trainer_state.json"
+    if trainer_state_path.is_file():
+        state = json.loads(trainer_state_path.read_text(encoding="utf-8"))
+        if isinstance(state, dict) and isinstance(state.get("global_step"), int):
+            return int(state["global_step"])
+    raise ValueError(
+        f"Unable to infer checkpoint step from {ckpt_dir}; pass --step explicitly."
+    )
+
+
+def _check_notebook_sync(notebook_path: Path) -> bool:
+    if not notebook_path.is_file():
+        return False
+    expected = (json.dumps(build_colab_notebook_dict(), indent=2, ensure_ascii=False) + "\n").encode(
+        "utf-8"
+    )
+    return notebook_path.read_bytes() == expected
+
+
+class _MicroLoRALinear(nn.Module):
+    """Frozen linear base wrapped with rank-r trainable LoRA parameters for CPU micro-smoke."""
+
+    def __init__(self, base: nn.Linear, rank: int, alpha: int) -> None:
+        super().__init__()
+        self.base = base
+        for param in self.base.parameters():
+            param.requires_grad_(False)
+        self.scaling = float(alpha) / float(rank)
+        self.lora_A = nn.Parameter(torch.randn(rank, base.in_features) * 0.02)
+        self.lora_B = nn.Parameter(torch.randn(base.out_features, rank) * 0.02)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.base(x) + ((x @ self.lora_A.t()) @ self.lora_B.t()) * self.scaling
+
+
+class _CpuMicroHybridModel(nn.Module):
+    """Minimal Qwen3.8-shaped model (frozen visual + DeltaNet/Attn/MLP) for CPU micro-smoke."""
+
+    def __init__(self, vocab_size: int, hidden_size: int = 16) -> None:
+        super().__init__()
+        self.visual = nn.Module()
+        self.visual.blocks = nn.ModuleList([nn.Module()])
+        self.visual.blocks[0].attn = nn.Module()
+        self.visual.blocks[0].attn.out_proj = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.visual.merger = nn.Module()
+        self.visual.merger.proj = nn.Linear(hidden_size, hidden_size, bias=False)
+
+        self.model = nn.Module()
+        self.model.language_model = nn.Module()
+        self.model.language_model.embed_tokens = nn.Embedding(vocab_size, hidden_size)
+
+        layer0 = nn.Module()
+        layer0.linear_attn = nn.Module()
+        for proj_name in DELTANET_PROJECTION_NAMES:
+            setattr(layer0.linear_attn, proj_name, nn.Linear(hidden_size, hidden_size, bias=False))
+        layer0.mlp = nn.Module()
+        for proj_name in MLP_PROJECTION_NAMES:
+            setattr(layer0.mlp, proj_name, nn.Linear(hidden_size, hidden_size, bias=False))
+
+        layer1 = nn.Module()
+        layer1.self_attn = nn.Module()
+        for proj_name in ATTENTION_PROJECTION_NAMES:
+            setattr(layer1.self_attn, proj_name, nn.Linear(hidden_size, hidden_size, bias=False))
+        layer1.mlp = nn.Module()
+        for proj_name in MLP_PROJECTION_NAMES:
+            setattr(layer1.mlp, proj_name, nn.Linear(hidden_size, hidden_size, bias=False))
+
+        self.model.language_model.layers = nn.ModuleList([layer0, layer1])
+        self.lm_head = nn.Linear(hidden_size, vocab_size, bias=False)
+
+        for param in self.parameters():
+            param.requires_grad_(False)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        labels: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        del attention_mask
+        h = self.model.language_model.embed_tokens(input_ids)
+        l0, l1 = self.model.language_model.layers[0], self.model.language_model.layers[1]
+        dn = (
+            l0.linear_attn.in_proj_qkv(h)
+            + l0.linear_attn.in_proj_z(h)
+            + l0.linear_attn.in_proj_a(h)
+            + l0.linear_attn.in_proj_b(h)
+            + l0.linear_attn.ba_proj(h)
+        )
+        h = h + torch.tanh(l0.linear_attn.out_proj(dn))
+        h = h + l0.mlp.down_proj(F.silu(l0.mlp.gate_proj(h)) * l0.mlp.up_proj(h))
+        attn = l1.self_attn.q_proj(h) + l1.self_attn.k_proj(h) + l1.self_attn.v_proj(h)
+        h = h + l1.self_attn.o_proj(torch.tanh(attn))
+        h = h + l1.mlp.down_proj(F.silu(l1.mlp.gate_proj(h)) * l1.mlp.up_proj(h))
+        logits = self.lm_head(h)
+        if labels is None:
+            return {"logits": logits}
+        loss = F.cross_entropy(
+            logits[:, :-1, :].contiguous().view(-1, logits.size(-1)),
+            labels[:, 1:].contiguous().view(-1),
+            ignore_index=-100,
+        )
+        return {"loss": loss, "logits": logits}
+
+
+def _build_cpu_micro_lora_model(vocab_size: int, config: RunConfig) -> nn.Module:
+    torch.manual_seed(config.data.seed)
+    model = _CpuMicroHybridModel(vocab_size=vocab_size, hidden_size=16)
+    discovered = discover_language_lora_targets(model)
+    pattern = re.compile(build_language_lora_target_regex(discovered))
+    for path, module in list(model.named_modules()):
+        if path and pattern.fullmatch(path) is not None and isinstance(module, nn.Linear):
+            parent_path, _, child = path.rpartition(".")
+            parent = model.get_submodule(parent_path) if parent_path else model
+            setattr(
+                parent,
+                child,
+                _MicroLoRALinear(module, rank=config.stage.lora_r, alpha=config.stage.lora_alpha),
+            )
+    verify_trainable_parameters(model, required_deltanet_layers=1)
+    return model
+
+
+def _build_offline_mock_eval_samples() -> list[dict[str, Any]]:
+    smoke = generate_local_smoke_samples()
+    replay: list[dict[str, Any]] = []
+    for sample in smoke:
+        rendered, spans = render_qwen38_text(sample)
+        assistant_span = rendered[spans[-1][0] : spans[-1][1]] if spans else ""
+        expected_tools = [tc.name for msg in sample.messages if msg.role == "assistant" for tc in msg.tool_calls]
+        if expected_tools:
+            # First assistant turn contains the XML tool call.
+            first_span = rendered[spans[0][0] : spans[0][1]]
+            replay.append(
+                {
+                    "assistant_output": first_span,
+                    "expect_tool_call": True,
+                    "expected_tool_name": expected_tools[0],
+                }
+            )
+        else:
+            replay.append(
+                {
+                    "assistant_output": assistant_span,
+                    "expect_tool_call": False,
+                }
+            )
+    return replay
+
+
+class _LlamaCppConverter:
+    """ConverterBackend wrapping a local llama.cpp checkout (`convert_hf_to_gguf.py` + `llama-quantize`)."""
+
+    def __init__(self, llama_cpp_dir: Path, quantize_bin: str | None = None) -> None:
+        self.llama_cpp_dir = Path(llama_cpp_dir)
+        self.convert_script = self.llama_cpp_dir / "convert_hf_to_gguf.py"
+        if not self.convert_script.is_file():
+            raise FileNotFoundError(f"Missing convert_hf_to_gguf.py in {self.llama_cpp_dir}")
+
+        resolved_quant = quantize_bin or shutil.which("llama-quantize")
+        if resolved_quant is None:
+            for candidate in (
+                self.llama_cpp_dir / "build" / "bin" / "llama-quantize",
+                self.llama_cpp_dir / "llama-quantize",
+            ):
+                if candidate.is_file():
+                    resolved_quant = str(candidate)
+                    break
+        if resolved_quant is None:
+            raise FileNotFoundError("llama-quantize binary not found on PATH or inside --llama-cpp-dir")
+
+        self.quantize_bin = resolved_quant
+        self.name = "llama.cpp"
+        rev_proc = subprocess.run(
+            ["git", "-C", str(self.llama_cpp_dir), "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.version = rev_proc.stdout.strip() if rev_proc.returncode == 0 and rev_proc.stdout.strip() else "unknown"
+        self._f16_cache: Path | None = None
+
+    def _ensure_f16_gguf(self, merged_dir: Path, output_dir: Path) -> Path:
+        if self._f16_cache is not None and self._f16_cache.is_file():
+            return self._f16_cache
+        f16_path = output_dir / f"{merged_dir.name}-F16.gguf"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(self.convert_script),
+                str(merged_dir),
+                "--outfile",
+                str(f16_path),
+                "--outtype",
+                "f16",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise UnsupportedExportError(
+                f"convert_hf_to_gguf.py failed for {merged_dir}: {proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        self._f16_cache = f16_path
+        return f16_path
+
+    def convert_language_gguf(self, merged_dir: Path, output_dir: Path, quant: str) -> Path:
+        f16_path = self._ensure_f16_gguf(merged_dir, output_dir)
+        out_path = output_dir / f"{merged_dir.name}-{quant}.gguf"
+        proc = subprocess.run(
+            [self.quantize_bin, str(f16_path), str(out_path), quant],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise UnsupportedExportError(
+                f"llama-quantize failed for {quant}: {proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        return out_path
+
+    def convert_mmproj(self, merged_dir: Path, output_dir: Path) -> Path:
+        mmproj_path = output_dir / f"mmproj-{merged_dir.name}-F16.gguf"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(self.convert_script),
+                str(merged_dir),
+                "--mmproj",
+                "--outfile",
+                str(mmproj_path),
+                "--outtype",
+                "f16",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise UnsupportedExportError(
+                f"mmproj conversion unsupported or failed: {proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        return mmproj_path
+
+
+@app.command("preflight")
+def preflight_cmd(
+    data: Path = typer.Option(_DEFAULT_DATA, "--data", help="DataMixConfig YAML path."),
+    stage: Path = typer.Option(_DEFAULT_STAGE, "--stage", help="StageConfig YAML path."),
+    model: Path = typer.Option(_DEFAULT_MODEL, "--model", help="ModelConfig YAML path."),
+    hardware: Path = typer.Option(_DEFAULT_HARDWARE, "--hardware", help="HardwareConfig YAML path."),
+    storage: Path = typer.Option(_DEFAULT_STORAGE, "--storage", help="StorageConfig YAML path."),
+    eval_cfg: Path | None = typer.Option(_DEFAULT_EVAL, "--eval", help="Optional EvalConfig YAML path."),
+    export_cfg: Path | None = typer.Option(_DEFAULT_EXPORT, "--export", help="Optional ExportConfig YAML path."),
+    output_dir: Path | None = typer.Option(
+        None,
+        "--output-dir",
+        help="Optional directory to persist dataset_manifest.json and preflight_summary.json.",
+    ),
+    fixture_dir: Path | None = typer.Option(
+        None, "--fixture-dir", help="Optional directory containing local <source.name>.jsonl fixtures."
+    ),
+    notebook_path: Path = typer.Option(
+        Path("notebooks/colab_runner.ipynb"),
+        "--notebook-path",
+        help="Colab runner notebook path to check for generator drift.",
+    ),
+    lockfile: Path = typer.Option(
+        Path("uv.lock"), "--lockfile", help="Path to committed uv.lock."
+    ),
+    validate_all_configs: bool = typer.Option(
+        True,
+        "--validate-all-configs/--no-validate-all-configs",
+        help="Validate all shipped YAML profiles under configs/.",
+    ),
+) -> None:
+    """Zero-cost local preflight validating YAML configs, uv.lock, smoke data/templates/collator, and notebook sync."""
+    repo_root = _default_repo_root()
+    resolved_lockfile = _resolve_repo_path(lockfile)
+    if not resolved_lockfile.is_file() or resolved_lockfile.stat().st_size == 0:
+        typer.echo(f"Preflight failed: missing or empty lockfile {resolved_lockfile}", err=True)
+        raise typer.Exit(code=1)
+
+    resolved_notebook = _resolve_repo_path(notebook_path)
+    if not _check_notebook_sync(resolved_notebook):
+        typer.echo(
+            f"Preflight failed: notebook drift detected at {resolved_notebook}. "
+            "Run `aiinfra generate-notebook` to resync.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        run_cfg = _load_run_cfg_from_flags(
+            model=model,
+            hardware=hardware,
+            storage=storage,
+            data=data,
+            stage=stage,
+            eval_path=eval_cfg,
+            export_path=export_cfg,
+        )
+        all_validated: list[str] = []
+        configs_dir = repo_root / "configs"
+        if validate_all_configs and configs_dir.is_dir():
+            all_validated = _validate_all_shipped_configs(configs_dir)
+    except Exception as exc:
+        typer.echo(f"Preflight config validation failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    processor = OfflineQwen38Processor()
+    tokenizer = extract_text_tokenizer(processor)
+
+    # Zero-network guarantee: remote HF datasets are schema-validated; local smoke fixtures run full pipeline checks.
+    all_local = bool(run_cfg.data.sources) and all(
+        src.repo_id.startswith("local/") for src in run_cfg.data.sources
+    )
+    if all_local or fixture_dir is not None:
+        smoke_cfg = run_cfg.data
+        samples = _load_samples_for_mix(smoke_cfg, fixture_dir=fixture_dir)
+        data_mode = "configured_local_or_fixture"
+    else:
+        smoke_cfg_path = repo_root / "configs" / "data" / "smoke_local.yaml"
+        smoke_cfg = (
+            load_yaml_model(smoke_cfg_path, DataMixConfig)
+            if smoke_cfg_path.is_file()
+            else DataMixConfig(name="smoke_local")
+        )
+        samples = generate_local_smoke_samples()
+        data_mode = "remote_schema_validated_plus_local_smoke"
+
+    def _run_checks(target_dir: Path) -> dict[str, Any]:
+        manifest = build_datasets(
+            samples=samples,
+            config=smoke_cfg,
+            token_counter=lambda sample: len(tokenizer.encode(render_qwen38_text(sample)[0])),
+            max_seq_length=run_cfg.stage.max_seq_length,
+            output_dir=target_dir,
+        )
+        if manifest.leakage_violations != 0:
+            raise ValueError(f"Expected 0 leakage violations, got {manifest.leakage_violations}")
+        if manifest.thinking_ratio < smoke_cfg.min_thinking_ratio:
+            raise ValueError(
+                f"thinking_ratio={manifest.thinking_ratio:.4f} < {smoke_cfg.min_thinking_ratio:.4f}"
+            )
+        if manifest.total_kept <= 0:
+            raise ValueError("Dataset preflight kept 0 samples")
+
+        splits = {
+            split_name: _load_jsonl_samples(target_dir / f"{split_name}.jsonl")
+            for split_name in ("train", "val", "test")
+        }
+        leakage = check_split_leakage(splits["train"], splits["val"], splits["test"])
+        if leakage:
+            raise ValueError(f"Split leakage detected after reload: {leakage}")
+
+        samples_checked = 0
+        tokenized_train: list[TokenizedExample] = []
+        for split_name, split_samples in splits.items():
+            for sample in split_samples:
+                res = validate_sample_template(sample, processor, run_cfg.stage.max_seq_length)
+                samples_checked += 1
+                if not res.valid:
+                    raise ValueError(
+                        f"Template validation failed on {split_name}/{sample.sample_id}: {res.errors}"
+                    )
+                if split_name == "train":
+                    tok_ex = tokenize_sample_with_labels(
+                        sample, processor, run_cfg.stage.max_seq_length
+                    )
+                    tokenized_train.append(tok_ex)
+
+        if not tokenized_train:
+            raise ValueError("Train split is empty after dataset build")
+        collator = PreTokenizedSFTCollator(pad_token_id=tokenizer.pad_token_id)
+        batch = collator(tokenized_train)
+        if set(batch.keys()) != {"input_ids", "attention_mask", "labels"}:
+            raise ValueError(f"Unexpected collated batch keys: {set(batch.keys())}")
+        supervised_tokens = int((batch["labels"] != -100).sum().item())
+        if supervised_tokens <= 0:
+            raise ValueError("Collated batch has zero supervised tokens")
+
+        summary: dict[str, Any] = {
+            "status": "passed",
+            "zero_cost_offline": True,
+            "data_mode": data_mode,
+            "uv_lock_present": True,
+            "uv_lock_bytes": resolved_lockfile.stat().st_size,
+            "configs_validated": all_validated,
+            "dataset_manifest": manifest.model_dump(),
+            "template_validation": {
+                "samples_checked": samples_checked,
+                "all_valid": True,
+            },
+            "collator_check": {
+                "batch_size": int(batch["input_ids"].shape[0]),
+                "seq_len": int(batch["input_ids"].shape[1]),
+                "supervised_tokens": supervised_tokens,
+            },
+            "notebook_sync": {
+                "path": str(resolved_notebook),
+                "in_sync": True,
+            },
+        }
+        return summary
+
+    try:
+        if output_dir is not None:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            summary = _run_checks(output_dir)
+            (output_dir / "preflight_summary.json").write_text(
+                json.dumps(summary, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        else:
+            with tempfile.TemporaryDirectory(prefix="aiinfra-preflight-") as tmp_dir:
+                summary = _run_checks(Path(tmp_dir))
+    except Exception as exc:
+        typer.echo(f"Preflight check failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(summary, indent=2))
+
+
+@app.command("prepare-data")
+def prepare_data_cmd(
+    data: Path = typer.Option(_DEFAULT_DATA, "--data", help="DataMixConfig YAML path."),
+    stage: Path = typer.Option(_DEFAULT_STAGE, "--stage", help="StageConfig YAML path."),
+    output_dir: Path = typer.Option(
+        Path("data/prepared"), "--output-dir", help="Output directory for JSONL splits and manifest."
+    ),
+    fixture_dir: Path | None = typer.Option(
+        None, "--fixture-dir", help="Optional directory containing local <source.name>.jsonl fixtures."
+    ),
+    verify_revisions: bool = typer.Option(
+        False, "--verify-revisions", help="Require every source to have revision_verified=True."
+    ),
+) -> None:
+    """Load configured sources (or local fixtures), deduplicate, split by group, and write dataset_manifest.json."""
+    try:
+        data_cfg = load_yaml_model(_resolve_repo_path(data), DataMixConfig)
+        stage_cfg = load_yaml_model(_resolve_repo_path(stage), StageConfig)
+        if verify_revisions:
+            unverified = [s.name for s in data_cfg.sources if not s.revision_verified]
+            if unverified:
+                raise ValueError(
+                    f"Sources with revision_verified=False under --verify-revisions: {unverified}"
+                )
+        samples = _load_samples_for_mix(data_cfg, fixture_dir=fixture_dir)
+        tokenizer = OfflineQwen38Tokenizer()
+        manifest = build_datasets(
+            samples=samples,
+            config=data_cfg,
+            token_counter=lambda sample: len(tokenizer.encode(render_qwen38_text(sample)[0])),
+            max_seq_length=stage_cfg.max_seq_length,
+            output_dir=output_dir,
+        )
+    except Exception as exc:
+        typer.echo(f"prepare-data failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps({"output_dir": str(output_dir), "manifest": manifest.model_dump()}, indent=2))
+
+
+@app.command("train")
+def train_cmd(
+    model: Path = typer.Option(_DEFAULT_MODEL, "--model", help="ModelConfig YAML path."),
+    hardware: Path = typer.Option(_DEFAULT_HARDWARE, "--hardware", help="HardwareConfig YAML path."),
+    storage: Path = typer.Option(_DEFAULT_STORAGE, "--storage", help="StorageConfig YAML path."),
+    data: Path = typer.Option(_DEFAULT_DATA, "--data", help="DataMixConfig YAML path."),
+    stage: Path = typer.Option(_DEFAULT_STAGE, "--stage", help="StageConfig YAML path."),
+    work_dir: Path | None = typer.Option(None, "--work-dir", help="Working directory for checkpoints and manifests."),
+    data_dir: Path | None = typer.Option(None, "--data-dir", help="Pre-prepared data directory with train.jsonl."),
+    fixture_dir: Path | None = typer.Option(None, "--fixture-dir", help="Optional local fixture directory."),
+    drive_run_dir: Path | None = typer.Option(None, "--drive-run-dir", help="Drive checkpoint directory override."),
+    resume: bool = typer.Option(
+        False, "--resume", help="Restore latest verified checkpoint from Drive before training if available."
+    ),
+    resume_from: Path | None = typer.Option(
+        None, "--resume-from", help="Explicit checkpoint directory to resume from."
+    ),
+    sync_to_drive: bool = typer.Option(
+        False, "--sync-to-drive", help="Sync each saved checkpoint immediately to Drive."
+    ),
+    cpu_micro_smoke: bool = typer.Option(
+        False, "--cpu-micro-smoke", help="Run tiny local CPU micro-SFT loop instead of GPU/Unsloth training."
+    ),
+    micro_steps: int = typer.Option(
+        2, "--micro-steps", min=1, help="Number of optimization steps under --cpu-micro-smoke."
+    ),
+) -> None:
+    """Run SFT training (or honestly report disabled/not_implemented for optional DPO/GRPO stages)."""
+    try:
+        run_cfg = _load_run_cfg_from_flags(
+            model=model,
+            hardware=hardware,
+            storage=storage,
+            data=data,
+            stage=stage,
+        )
+    except Exception as exc:
+        typer.echo(f"Failed loading RunConfig: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if run_cfg.stage.stage == "dpo":
+        dpo_res = run_dpo(run_cfg)
+        typer.echo(json.dumps(dpo_res, indent=2))
+        if dpo_res.get("status") != "disabled":
+            raise typer.Exit(code=1)
+        return
+
+    if run_cfg.stage.stage == "grpo":
+        grpo_res = run_grpo(run_cfg)
+        typer.echo(json.dumps(grpo_res, indent=2))
+        if grpo_res.get("status") != "disabled":
+            raise typer.Exit(code=1)
+        return
+
+    if not run_cfg.stage.enabled:
+        typer.echo(
+            json.dumps(
+                {
+                    "stage": run_cfg.stage.stage,
+                    "run_name": run_cfg.stage.run_name,
+                    "status": "disabled",
+                    "implemented": True,
+                },
+                indent=2,
+            )
+        )
+        return
+
+    resolved_work = work_dir or _default_work_dir(run_cfg)
+    resolved_drive_run = drive_run_dir or _default_drive_run_dir(run_cfg)
+
+    if not cpu_micro_smoke:
+        try:
+            probe = probe_hardware(temp_dir=resolved_work, drive_dir=resolved_drive_run)
+            validate_hardware_against_profile(probe, run_cfg.hardware, run_cfg.storage)
+        except HardwareMismatchError as exc:
+            typer.echo(f"Hardware/storage guard failed: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+
+    config_sha256 = _compute_config_sha256(run_cfg)
+    dataset_sha256 = _resolve_dataset_sha256(run_cfg)
+
+    resolved_resume: Path | None = None
+    if resume_from is not None:
+        resolved_resume = _resolve_repo_path(resume_from)
+        try:
+            _verify_checkpoint_files_present(resolved_resume)
+        except Exception as exc:
+            typer.echo(f"Invalid --resume-from checkpoint: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+    elif resume:
+        resolved_resume = resolve_and_verify_checkpoint(
+            drive_run_dir=resolved_drive_run,
+            expected_base_revision=run_cfg.model.revision,
+            expected_config_sha256=config_sha256,
+            expected_dataset_sha256=dataset_sha256,
+        )
+
+    processor = OfflineQwen38Processor()
+    tokenizer = extract_text_tokenizer(processor)
+
+    try:
+        if data_dir is not None and (data_dir / "train.jsonl").is_file():
+            train_samples = _load_jsonl_samples(data_dir / "train.jsonl")
+            val_path = data_dir / "val.jsonl"
+            val_samples = _load_jsonl_samples(val_path) if val_path.is_file() else []
+        else:
+            raw_samples = _load_samples_for_mix(run_cfg.data, fixture_dir=fixture_dir)
+            prep_dir = resolved_work / "prepared_data"
+            build_datasets(
+                samples=raw_samples,
+                config=run_cfg.data,
+                token_counter=lambda sample: len(tokenizer.encode(render_qwen38_text(sample)[0])),
+                max_seq_length=run_cfg.stage.max_seq_length,
+                output_dir=prep_dir,
+            )
+            train_samples = _load_jsonl_samples(prep_dir / "train.jsonl")
+            val_samples = _load_jsonl_samples(prep_dir / "val.jsonl")
+
+        train_examples = [
+            tokenize_sample_with_labels(s, processor, run_cfg.stage.max_seq_length)
+            for s in train_samples
+        ]
+        val_examples = [
+            tokenize_sample_with_labels(s, processor, run_cfg.stage.max_seq_length)
+            for s in val_samples
+        ]
+    except Exception as exc:
+        typer.echo(f"Failed preparing training examples: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    def _on_ckpt_saved(ckpt_dir: Path, step: int) -> None:
+        if sync_to_drive:
+            sync_checkpoint_to_drive(
+                local_ckpt_dir=ckpt_dir,
+                drive_run_dir=resolved_drive_run,
+                base_repo_id=run_cfg.model.repo_id,
+                base_revision=run_cfg.model.revision,
+                config_sha256=config_sha256,
+                dataset_sha256=dataset_sha256,
+                step=step,
+            )
+
+    try:
+        if cpu_micro_smoke:
+            micro_model = _build_cpu_micro_lora_model(processor.vocab_size, run_cfg)
+            result = run_cpu_micro_sft(
+                model=micro_model,
+                examples=train_examples,
+                pad_token_id=tokenizer.pad_token_id,
+                config=run_cfg,
+                work_dir=resolved_work,
+                total_steps=micro_steps,
+                save_every_steps=micro_steps,
+                resume_from=resolved_resume,
+                on_checkpoint_saved=_on_ckpt_saved if sync_to_drive else None,
+            )
+        else:
+            result = run_sft(
+                config=run_cfg,
+                train_examples=train_examples,
+                eval_examples=val_examples,
+                work_dir=resolved_work,
+                pad_token_id=tokenizer.pad_token_id,
+                resume_from=resolved_resume,
+                on_checkpoint_saved=_on_ckpt_saved if sync_to_drive else None,
+            )
+    except Exception as exc:
+        typer.echo(f"Training failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(result.model_dump_json(indent=2))
+
+
+@app.command("sync")
+def sync_cmd(
+    model: Path = typer.Option(_DEFAULT_MODEL, "--model", help="ModelConfig YAML path."),
+    hardware: Path = typer.Option(_DEFAULT_HARDWARE, "--hardware", help="HardwareConfig YAML path."),
+    storage: Path = typer.Option(_DEFAULT_STORAGE, "--storage", help="StorageConfig YAML path."),
+    data: Path = typer.Option(_DEFAULT_DATA, "--data", help="DataMixConfig YAML path."),
+    stage: Path = typer.Option(_DEFAULT_STAGE, "--stage", help="StageConfig YAML path."),
+    local_ckpt_dir: Path | None = typer.Option(
+        None,
+        "--local-ckpt-dir",
+        help="Local checkpoint-<step> directory to sync (defaults to latest under work_dir/checkpoints).",
+    ),
+    drive_run_dir: Path | None = typer.Option(
+        None,
+        "--drive-run-dir",
+        help="Target Drive checkpoint directory (defaults to <drive_root>/checkpoints/<run_name>).",
+    ),
+    work_dir: Path | None = typer.Option(
+        None, "--work-dir", help="Work directory used to auto-discover checkpoints."
+    ),
+    step: int | None = typer.Option(
+        None, "--step", help="Global step number (inferred from checkpoint dir or trainer_state.json if omitted)."
+    ),
+    dataset_manifest: Path | None = typer.Option(
+        None, "--dataset-manifest", help="Optional dataset_manifest.json path for SHA256 binding."
+    ),
+    dataset_sha256: str | None = typer.Option(
+        None, "--dataset-sha256", help="Explicit dataset SHA256 override."
+    ),
+    config_sha256: str | None = typer.Option(
+        None, "--config-sha256", help="Explicit config SHA256 override."
+    ),
+    skip_if_verified: bool = typer.Option(
+        False,
+        "--skip-if-verified",
+        help="If checkpoint-<step> is already verified on Drive with matching hashes, succeed without overwriting.",
+    ),
+) -> None:
+    """Verify adapter-only identity & SHA256 and atomically publish checkpoint-<step> to Drive."""
+    try:
+        run_cfg = _load_run_cfg_from_flags(
+            model=model,
+            hardware=hardware,
+            storage=storage,
+            data=data,
+            stage=stage,
+        )
+        cfg_sha = config_sha256.strip() if config_sha256 else _compute_config_sha256(run_cfg)
+        ds_sha = _resolve_dataset_sha256(
+            run_cfg, dataset_manifest_path=dataset_manifest, explicit_sha256=dataset_sha256
+        )
+        resolved_work = work_dir or _default_work_dir(run_cfg)
+        resolved_drive_run = drive_run_dir or _default_drive_run_dir(run_cfg)
+        resolved_ckpt = (
+            local_ckpt_dir
+            if local_ckpt_dir is not None
+            else _find_latest_checkpoint_dir(resolved_work / "checkpoints")
+        )
+        resolved_step = _resolve_checkpoint_step(resolved_ckpt, step)
+        existing_snapshot = resolved_drive_run / f"checkpoint-{resolved_step}"
+
+        if skip_if_verified and existing_snapshot.exists():
+            verified_meta = _verify_drive_snapshot(
+                existing_snapshot,
+                expected_base_revision=run_cfg.model.revision,
+                expected_config_sha256=cfg_sha,
+                expected_dataset_sha256=ds_sha,
+            )
+            if verified_meta is not None:
+                typer.echo(
+                    json.dumps(
+                        {
+                            "status": "already_verified",
+                            "step": resolved_step,
+                            "snapshot_path": str(existing_snapshot),
+                            "latest_verified": str(resolved_drive_run / LATEST_VERIFIED_FILENAME),
+                            "base_revision": run_cfg.model.revision,
+                            "config_sha256": cfg_sha,
+                            "dataset_sha256": ds_sha,
+                        },
+                        indent=2,
+                    )
+                )
+                return
+
+        snapshot_path = sync_checkpoint_to_drive(
+            local_ckpt_dir=resolved_ckpt,
+            drive_run_dir=resolved_drive_run,
+            base_repo_id=run_cfg.model.repo_id,
+            base_revision=run_cfg.model.revision,
+            config_sha256=cfg_sha,
+            dataset_sha256=ds_sha,
+            step=resolved_step,
+        )
+    except (CheckpointVerificationError, Exception) as exc:
+        typer.echo(f"Checkpoint sync failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(
+        json.dumps(
+            {
+                "status": "synced",
+                "step": resolved_step,
+                "snapshot_path": str(snapshot_path),
+                "latest_verified": str(resolved_drive_run / LATEST_VERIFIED_FILENAME),
+                "base_revision": run_cfg.model.revision,
+                "config_sha256": cfg_sha,
+                "dataset_sha256": ds_sha,
+            },
+            indent=2,
+        )
+    )
+
+
+@app.command("restore")
+def restore_cmd(
+    model: Path = typer.Option(_DEFAULT_MODEL, "--model", help="ModelConfig YAML path."),
+    hardware: Path = typer.Option(_DEFAULT_HARDWARE, "--hardware", help="HardwareConfig YAML path."),
+    storage: Path = typer.Option(_DEFAULT_STORAGE, "--storage", help="StorageConfig YAML path."),
+    data: Path = typer.Option(_DEFAULT_DATA, "--data", help="DataMixConfig YAML path."),
+    stage: Path = typer.Option(_DEFAULT_STAGE, "--stage", help="StageConfig YAML path."),
+    drive_run_dir: Path | None = typer.Option(
+        None,
+        "--drive-run-dir",
+        help="Drive checkpoint directory (defaults to <drive_root>/checkpoints/<run_name>).",
+    ),
+    dataset_manifest: Path | None = typer.Option(
+        None, "--dataset-manifest", help="Optional dataset_manifest.json path for SHA256 verification."
+    ),
+    dataset_sha256: str | None = typer.Option(
+        None, "--dataset-sha256", help="Explicit dataset SHA256 override."
+    ),
+    config_sha256: str | None = typer.Option(
+        None, "--config-sha256", help="Explicit config SHA256 override."
+    ),
+    require: bool = typer.Option(
+        False, "--require", help="Exit non-zero if no valid compatible checkpoint is found."
+    ),
+) -> None:
+    """Resolve and re-verify the latest compatible Drive checkpoint (with automatic fallback)."""
+    try:
+        run_cfg = _load_run_cfg_from_flags(
+            model=model,
+            hardware=hardware,
+            storage=storage,
+            data=data,
+            stage=stage,
+        )
+        cfg_sha = config_sha256.strip() if config_sha256 else _compute_config_sha256(run_cfg)
+        ds_sha = _resolve_dataset_sha256(
+            run_cfg, dataset_manifest_path=dataset_manifest, explicit_sha256=dataset_sha256
+        )
+        resolved_drive_run = drive_run_dir or _default_drive_run_dir(run_cfg)
+        resolved_ckpt = resolve_and_verify_checkpoint(
+            drive_run_dir=resolved_drive_run,
+            expected_base_revision=run_cfg.model.revision,
+            expected_config_sha256=cfg_sha,
+            expected_dataset_sha256=ds_sha,
+        )
+    except Exception as exc:
+        typer.echo(f"Checkpoint restore failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if resolved_ckpt is None:
+        payload = {
+            "status": "not_found",
+            "checkpoint_path": None,
+            "step": None,
+            "drive_run_dir": str(resolved_drive_run),
+            "expected_base_revision": run_cfg.model.revision,
+            "config_sha256": cfg_sha,
+            "dataset_sha256": ds_sha,
+        }
+        typer.echo(json.dumps(payload, indent=2))
+        if require:
+            raise typer.Exit(code=1)
+        return
+
+    resolved_step = _resolve_checkpoint_step(resolved_ckpt, None)
+    typer.echo(
+        json.dumps(
+            {
+                "status": "restored",
+                "checkpoint_path": str(resolved_ckpt),
+                "step": resolved_step,
+                "base_revision": run_cfg.model.revision,
+                "config_sha256": cfg_sha,
+                "dataset_sha256": ds_sha,
+            },
+            indent=2,
+        )
+    )
+
+
+@app.command("eval")
+def eval_cmd(
+    model: Path = typer.Option(_DEFAULT_MODEL, "--model", help="ModelConfig YAML path."),
+    hardware: Path = typer.Option(_DEFAULT_HARDWARE, "--hardware", help="HardwareConfig YAML path."),
+    storage: Path = typer.Option(_DEFAULT_STORAGE, "--storage", help="StorageConfig YAML path."),
+    data: Path = typer.Option(_DEFAULT_DATA, "--data", help="DataMixConfig YAML path."),
+    stage: Path = typer.Option(_DEFAULT_STAGE, "--stage", help="StageConfig YAML path."),
+    eval_cfg: Path = typer.Option(_DEFAULT_EVAL, "--eval", help="EvalConfig YAML path."),
+    output_dir: Path | None = typer.Option(
+        None, "--output-dir", help="Output directory for eval_report.json and eval_report.md."
+    ),
+    mock: bool = typer.Option(
+        False,
+        "--mock",
+        help="Run offline mock format checks only (strictly marking real_tool_tasks & formal_benchmarks not_run).",
+    ),
+    mock_samples_json: Path | None = typer.Option(
+        None, "--mock-samples-json", help="Optional JSON list of mock samples."
+    ),
+    refusal_json: Path | None = typer.Option(
+        None, "--refusal-json", help="Optional JSON list of refusal predictions."
+    ),
+    compare_official: Path | None = typer.Option(
+        None, "--compare-official", help="Official ModelEvalSnapshot JSON for short-compare."
+    ),
+    compare_huihui: Path | None = typer.Option(
+        None, "--compare-huihui", help="Huihui ModelEvalSnapshot JSON for short-compare."
+    ),
+    compare_stage: Path = typer.Option(
+        Path("configs/stages/sft_short_compare.yaml"),
+        "--compare-stage",
+        help="StageConfig YAML holding short_compare_rules.",
+    ),
+    compare_output: Path | None = typer.Option(
+        None, "--compare-output", help="Destination path for selection_decision.json."
+    ),
+) -> None:
+    """Run 3-tier evaluation reporting (keeping unexecuted real/formal tiers `not_run`) or short-compare selection."""
+    if (compare_official is None) ^ (compare_huihui is None):
+        typer.echo(
+            "Both --compare-official and --compare-huihui must be provided together.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    if compare_official is not None and compare_huihui is not None:
+        try:
+            official_snap = ModelEvalSnapshot.model_validate_json(
+                _resolve_repo_path(compare_official).read_text(encoding="utf-8")
+            )
+            huihui_snap = ModelEvalSnapshot.model_validate_json(
+                _resolve_repo_path(compare_huihui).read_text(encoding="utf-8")
+            )
+            cmp_stage = load_yaml_model(_resolve_repo_path(compare_stage), StageConfig)
+            if cmp_stage.short_compare_rules is None:
+                raise ValueError(f"{compare_stage} does not define short_compare_rules")
+            decision_path = compare_output or (
+                (output_dir or Path("eval_outputs")) / "selection_decision.json"
+            )
+            decision = select_winning_base(
+                official=official_snap,
+                huihui=huihui_snap,
+                rules=cmp_stage.short_compare_rules,
+                output_path=decision_path,
+            )
+        except Exception as exc:
+            typer.echo(f"Short-compare selection failed: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+        typer.echo(decision.model_dump_json(indent=2))
+        return
+
+    try:
+        run_cfg = _load_run_cfg_from_flags(
+            model=model,
+            hardware=hardware,
+            storage=storage,
+            data=data,
+            stage=stage,
+            eval_path=eval_cfg,
+        )
+        assert run_cfg.eval is not None
+        out_dir = output_dir or (_default_work_dir(run_cfg) / "eval")
+
+        loaded_mock_samples: list[dict[str, Any]] | None = None
+        if mock_samples_json is not None:
+            loaded_mock_samples = json.loads(
+                _resolve_repo_path(mock_samples_json).read_text(encoding="utf-8")
+            )
+        elif mock:
+            loaded_mock_samples = _build_offline_mock_eval_samples()
+
+        loaded_refusal: list[dict[str, Any]] | None = None
+        if refusal_json is not None:
+            loaded_refusal = json.loads(
+                _resolve_repo_path(refusal_json).read_text(encoding="utf-8")
+            )
+
+        report = run_evaluation_suite(
+            config=run_cfg.eval,
+            run_id=run_cfg.stage.run_name,
+            model_repo=run_cfg.model.repo_id,
+            model_revision=run_cfg.model.revision,
+            verification_level="offline_unit_mock",
+            mock_samples=loaded_mock_samples,
+            real_tasks=None,
+            model_client=None,
+            formal_benchmark_results=None,
+            refusal_predictions=loaded_refusal,
+            vision_manifest_path=None,
+            vision_evaluator=None,
+            local_latency_metrics=None,
+            output_dir=out_dir,
+        )
+    except Exception as exc:
+        typer.echo(f"Evaluation failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(report.model_dump_json(indent=2))
+
+
+@app.command("export")
+def export_cmd(
+    model: Path = typer.Option(_DEFAULT_MODEL, "--model", help="ModelConfig YAML path."),
+    hardware: Path = typer.Option(_DEFAULT_HARDWARE, "--hardware", help="HardwareConfig YAML path."),
+    storage: Path = typer.Option(_DEFAULT_STORAGE, "--storage", help="StorageConfig YAML path."),
+    data: Path = typer.Option(_DEFAULT_DATA, "--data", help="DataMixConfig YAML path."),
+    stage: Path = typer.Option(_DEFAULT_STAGE, "--stage", help="StageConfig YAML path."),
+    export_cfg: Path = typer.Option(_DEFAULT_EXPORT, "--export", help="ExportConfig YAML path."),
+    dry_run_preflight: bool = typer.Option(
+        False,
+        "--dry-run-preflight",
+        help="Run staged resource estimation & preflight checks without 27B weights or merge/GGUF conversion.",
+    ),
+    enforce_resources: bool = typer.Option(
+        False,
+        "--enforce-resources",
+        help="Fail non-zero under --dry-run-preflight even without explicit resource overrides.",
+    ),
+    base_model_dir: Path | None = typer.Option(None, "--base-model-dir", help="Local base model directory."),
+    adapter_dir: Path | None = typer.Option(None, "--adapter-dir", help="Verified LoRA adapter directory."),
+    merged_dir: Path | None = typer.Option(None, "--merged-dir", help="Destination merged BF16 directory."),
+    output_dir: Path | None = typer.Option(None, "--output-dir", help="Destination GGUF + mmproj output directory."),
+    llama_cpp_dir: Path | None = typer.Option(
+        None,
+        "--llama-cpp-dir",
+        help="Local llama.cpp checkout containing convert_hf_to_gguf.py and llama-quantize.",
+    ),
+    merge_only: bool = typer.Option(
+        False,
+        "--merge-only",
+        help="Stop after verifying multimodal BF16 merge without running llama.cpp GGUF conversion.",
+    ),
+    work_dir: Path | None = typer.Option(None, "--work-dir", help="Temp working directory override."),
+    drive_dir: Path | None = typer.Option(None, "--drive-dir", help="Google Drive root override."),
+    host_ram_gb: float | None = typer.Option(None, "--host-ram-gb", help="Override probed host RAM (GB)."),
+    gpu_vram_gb: float | None = typer.Option(None, "--gpu-vram-gb", help="Override probed GPU VRAM (GB)."),
+    temp_disk_free_gb: float | None = typer.Option(
+        None, "--temp-disk-free-gb", help="Override probed temp disk free space (GB)."
+    ),
+    drive_free_gb: float | None = typer.Option(
+        None, "--drive-free-gb", help="Override probed Google Drive free space (GB)."
+    ),
+) -> None:
+    """Check staged host RAM/VRAM/temp-disk/Drive resources, then merge multimodal LoRA & export GGUF/mmproj."""
+    try:
+        run_cfg = _load_run_cfg_from_flags(
+            model=model,
+            hardware=hardware,
+            storage=storage,
+            data=data,
+            stage=stage,
+            export_path=export_cfg,
+        )
+        assert run_cfg.export is not None
+        cfg_export = run_cfg.export
+    except Exception as exc:
+        typer.echo(f"Failed loading export RunConfig: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    resolved_work = work_dir or _default_work_dir(run_cfg)
+    resolved_drive = drive_dir or Path(run_cfg.storage.drive_root)
+    probe = probe_hardware(temp_dir=resolved_work, drive_dir=resolved_drive)
+
+    overrides_given = any(
+        val is not None
+        for val in (host_ram_gb, gpu_vram_gb, temp_disk_free_gb, drive_free_gb)
+    )
+    eff_ram = probe.host_ram_gb if host_ram_gb is None else host_ram_gb
+    eff_vram = probe.gpu_vram_gb if gpu_vram_gb is None else gpu_vram_gb
+    eff_temp = probe.temp_disk_free_gb if temp_disk_free_gb is None else temp_disk_free_gb
+    eff_drive = (
+        (probe.drive_free_gb if probe.drive_free_gb is not None else 0.0)
+        if drive_free_gb is None
+        else drive_free_gb
+    )
+
+    plan = compute_staged_export_requirements(cfg_export)
+    resource_passed = True
+    resource_error: str | None = None
+    try:
+        plan = check_export_resources(
+            host_ram_gb=eff_ram,
+            gpu_vram_gb=eff_vram,
+            temp_disk_free_gb=eff_temp,
+            drive_free_gb=eff_drive,
+            cfg=cfg_export,
+        )
+    except ResourcePreflightError as exc:
+        resource_passed = False
+        resource_error = str(exc)
+        if not dry_run_preflight or enforce_resources or overrides_given:
+            typer.echo(f"Export resource preflight failed: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+
+    if dry_run_preflight:
+        typer.echo(
+            json.dumps(
+                {
+                    "dry_run": True,
+                    "resource_check_passed": resource_passed,
+                    "resource_error": resource_error,
+                    "probe": {
+                        "gpu_name": probe.gpu_name,
+                        "gpu_vram_gb": eff_vram,
+                        "host_ram_gb": eff_ram,
+                        "temp_disk_free_gb": eff_temp,
+                        "drive_free_gb": probe.drive_free_gb if drive_free_gb is None else eff_drive,
+                    },
+                    "plan": plan.model_dump(),
+                },
+                indent=2,
+            )
+        )
+        return
+
+    resolved_adapter = adapter_dir
+    if resolved_adapter is None:
+        resolved_adapter = resolve_and_verify_checkpoint(
+            drive_run_dir=_default_drive_run_dir(run_cfg),
+            expected_base_revision=run_cfg.model.revision,
+            expected_config_sha256=_compute_config_sha256(run_cfg),
+            expected_dataset_sha256=_resolve_dataset_sha256(run_cfg),
+        )
+    if resolved_adapter is None or base_model_dir is None:
+        typer.echo(
+            "Export requires both --base-model-dir and a verified --adapter-dir (or verified Drive checkpoint).",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    target_merged = merged_dir or (resolved_work / "merged_bf16")
+    target_export = output_dir or (resolved_drive / "exports" / run_cfg.stage.run_name)
+
+    try:
+        merge_res = merge_lora_preserving_multimodal(
+            base_model_dir=base_model_dir,
+            adapter_dir=resolved_adapter,
+            output_dir=target_merged,
+        )
+    except MergeVerificationError as exc:
+        typer.echo(f"Multimodal merge verification failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if merge_only:
+        typer.echo(
+            json.dumps(
+                {
+                    "status": "merged_only",
+                    "merged_verification": merge_res.model_dump(),
+                    "merged_dir": str(target_merged),
+                },
+                indent=2,
+            )
+        )
+        return
+
+    if llama_cpp_dir is None:
+        typer.echo(
+            "Multimodal BF16 merge verified, but GGUF + mmproj conversion requires --llama-cpp-dir "
+            "(or pass --merge-only to stop after BF16 merge verification).",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        converter = _LlamaCppConverter(llama_cpp_dir=llama_cpp_dir)
+        export_report = export_gguf_and_mmproj(
+            merged_dir=target_merged,
+            output_dir=target_export,
+            cfg=cfg_export,
+            converter=converter,
+            smoke_results=None,
+            report_path=target_export / "export_report.json",
+        )
+    except Exception as exc:
+        typer.echo(f"GGUF export failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(
+        json.dumps(
+            {
+                "status": "exported_pending_real_load_smoke",
+                "merged_verification": merge_res.model_dump(),
+                "export_report": export_report.model_dump(),
+            },
+            indent=2,
+        )
+    )
+
+
+@app.command("colab-launch")
+def colab_launch_cmd(
+    hardware: Path = typer.Option(_DEFAULT_HARDWARE, "--hardware", help="HardwareConfig YAML path."),
+    storage: Path = typer.Option(_DEFAULT_STORAGE, "--storage", help="StorageConfig YAML path."),
+    session: str = typer.Option("aiinfra-qwen38", "--session", help="Colab CLI session name."),
+    remote_cmd: str = typer.Option(
+        "python -m aiinfra.cli preflight --data configs/data/smoke_local.yaml --stage configs/stages/sft_smoke.yaml",
+        "--remote-cmd",
+        help="Remote CLI command or .py/.ipynb script path.",
+    ),
+    colab_bin: str = typer.Option(
+        "colab", "--colab-bin", help="Official google-colab-cli v0.8.0 binary path or name."
+    ),
+    high_mem: bool = typer.Option(False, "--high-mem", help="Request --high-mem in `colab new`."),
+    drive_mount_path: str = typer.Option(
+        "/content/drive", "--drive-mount-path", help="Drive mount target inside Colab VM."
+    ),
+    dry_run: bool = typer.Option(
+        True,
+        "--dry-run/--execute",
+        help="Print single-shot commands safely (default) or execute them via colab-cli.",
+    ),
+) -> None:
+    """Build or run single-shot `google-colab-cli v0.8.0` (`new` -> `drivemount` -> `exec`) commands."""
+    try:
+        hw_cfg = load_yaml_model(_resolve_repo_path(hardware), HardwareConfig)
+        load_yaml_model(_resolve_repo_path(storage), StorageConfig)
+        commands = build_colab_cli_commands(
+            gpu=hw_cfg.gpu_type,
+            session=session,
+            drive_mount_path=drive_mount_path,
+            remote_python_cmd=remote_cmd,
+            colab_bin=colab_bin,
+            high_mem=high_mem,
+            max_retries=DEFAULT_MAX_RETRIES,
+        )
+        exec_stdin = (
+            None
+            if remote_cmd.strip().endswith((".py", ".ipynb"))
+            else build_remote_exec_stdin(remote_cmd)
+        )
+    except Exception as exc:
+        typer.echo(f"colab-launch failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    payload = {
+        "mode": "dry_run" if dry_run else "execute",
+        "max_retries": DEFAULT_MAX_RETRIES,
+        "commands": commands,
+        "command_strings": [shlex.join(cmd) for cmd in commands],
+        "exec_stdin": exec_stdin,
+    }
+    typer.echo(json.dumps(payload, indent=2))
+    if dry_run:
+        return
+
+    resolved_bin = shutil.which(colab_bin) or (colab_bin if Path(colab_bin).is_file() else None)
+    if resolved_bin is None:
+        typer.echo(
+            f"Colab CLI binary {colab_bin!r} not found on PATH; cannot execute.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    for idx, cmd in enumerate(commands):
+        stdin_data = exec_stdin if (idx == 2 and exec_stdin is not None) else None
+        proc = subprocess.run(cmd, input=stdin_data, text=True, check=False)
+        if proc.returncode != 0:
+            typer.echo(
+                f"Single-shot command {shlex.join(cmd)!r} exited with {proc.returncode}. "
+                "Aggressive retries are disabled; on 503 Service Unavailable switch to notebooks/colab_runner.ipynb.",
+                err=True,
+            )
+            raise typer.Exit(code=proc.returncode)
+
+
+@app.command("generate-notebook")
+def generate_notebook_cmd(
+    output: Path = typer.Option(
+        Path("notebooks/colab_runner.ipynb"),
+        "--output",
+        help="Destination path for thin Colab runner notebook.",
+    ),
+    check: bool = typer.Option(
+        False,
+        "--check",
+        help="Check whether existing notebook matches generator without modifying it (exits non-zero on drift).",
+    ),
+) -> None:
+    """Deterministically regenerate `notebooks/colab_runner.ipynb` or check for drift."""
+    resolved_out = _resolve_repo_path(output) if check else output
+    if check:
+        if not resolved_out.is_file():
+            typer.echo(
+                json.dumps({"status": "missing", "path": str(resolved_out)}, indent=2)
+            )
+            raise typer.Exit(code=1)
+        if not _check_notebook_sync(resolved_out):
+            typer.echo(
+                json.dumps({"status": "drift_detected", "path": str(resolved_out)}, indent=2)
+            )
+            raise typer.Exit(code=1)
+        typer.echo(json.dumps({"status": "in_sync", "path": str(resolved_out)}, indent=2))
+        return
+
+    written = generate_colab_notebook(output)
+    typer.echo(json.dumps({"status": "generated", "path": str(written)}, indent=2))
+
+
+if __name__ == "__main__":
+    app()

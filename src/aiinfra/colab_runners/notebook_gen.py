@@ -199,6 +199,8 @@ if ACTION == "train":
             DATA_CONFIG,
             "--stage",
             STAGE_CONFIG,
+            "--resume",
+            "--sync-to-drive",
         ],
         check=True,
     )
@@ -218,6 +220,7 @@ if ACTION == "train":
             DATA_CONFIG,
             "--stage",
             STAGE_CONFIG,
+            "--skip-if-verified",
         ],
         check=True,
     )
