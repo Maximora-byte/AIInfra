@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +71,7 @@ from aiinfra.templates.qwen38 import (
     OfflineQwen38Processor,
     OfflineQwen38Tokenizer,
     TokenizedExample,
+    canonical_to_qwen38_messages,
     extract_text_tokenizer,
     render_qwen38_text,
     tokenize_sample_with_labels,
@@ -79,8 +81,11 @@ from aiinfra.training.backends import (
     ATTENTION_PROJECTION_NAMES,
     DELTANET_PROJECTION_NAMES,
     MLP_PROJECTION_NAMES,
+    TrainableParamReport,
+    TrainingBackend,
     build_language_lora_target_regex,
     discover_language_lora_targets,
+    get_backend,
     verify_trainable_parameters,
 )
 from aiinfra.training.dpo import run_dpo
@@ -136,7 +141,8 @@ def _canonical_json_sha256(payload: Any) -> str:
 
 
 def _compute_config_sha256(config: RunConfig) -> str:
-    return _canonical_json_sha256(config.model_dump(mode="json"))
+    core_cfg = config.model_copy(update={"eval": None, "export": None})
+    return _canonical_json_sha256(core_cfg.model_dump(mode="json"))
 
 
 def _resolve_dataset_sha256(
@@ -414,10 +420,93 @@ def _build_offline_mock_eval_samples() -> list[dict[str, Any]]:
     return replay
 
 
+class _CachedTrainingBackend:
+    """Single-load TrainingBackend adapter so CLI pre-tokenization and run_sft share one model load."""
+
+    def __init__(self, inner: TrainingBackend) -> None:
+        self._inner = inner
+        self.name = inner.name
+        self._loaded: tuple[Any, Any] | None = None
+
+    def load_model_and_tokenizer(self, config: RunConfig) -> tuple[Any, Any]:
+        if self._loaded is None:
+            self._loaded = self._inner.load_model_and_tokenizer(config)
+        return self._loaded
+
+    def apply_lora(
+        self, model: Any, config: RunConfig
+    ) -> tuple[Any, list[str], TrainableParamReport]:
+        return self._inner.apply_lora(model, config)
+
+
+def _sequence_length(seq: Any) -> int:
+    if hasattr(seq, "tolist"):
+        seq = seq.tolist()
+    if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes)):
+        if seq and isinstance(seq[0], Sequence) and not isinstance(seq[0], (str, bytes)):
+            return len(seq[0])
+        return len(seq)
+    raise TypeError(f"Expected token sequence, got {type(seq).__name__}")
+
+
+def _count_sample_tokens(sample: CanonicalSample, tokenizer: Any) -> int:
+    """Count untruncated tokens for `sample` using the active tokenizer."""
+    apply_fn = getattr(tokenizer, "apply_chat_template", None)
+    if callable(apply_fn):
+        qwen_messages = canonical_to_qwen38_messages(sample)
+        try:
+            encoded = apply_fn(
+                qwen_messages,
+                tools=sample.tools or None,
+                tokenize=True,
+                add_generation_prompt=False,
+                enable_thinking=sample.enable_thinking,
+            )
+            if isinstance(encoded, Mapping) and "input_ids" in encoded:
+                return _sequence_length(encoded["input_ids"])
+            if isinstance(encoded, Sequence) and not isinstance(encoded, (str, bytes)):
+                return _sequence_length(encoded)
+        except TypeError:
+            pass
+
+    rendered, _ = render_qwen38_text(sample)
+    encode_fn = getattr(tokenizer, "encode", None)
+    if callable(encode_fn):
+        try:
+            return len(encode_fn(rendered, add_special_tokens=False))
+        except TypeError:
+            return len(encode_fn(rendered))
+    if callable(tokenizer):
+        encoded = tokenizer(rendered, add_special_tokens=False)
+        if isinstance(encoded, Mapping) and "input_ids" in encoded:
+            return _sequence_length(encoded["input_ids"])
+    raise TypeError(f"Tokenizer {type(tokenizer).__name__} does not support token counting")
+
+
+def _resolve_train_drive_probe_anchor(
+    drive_run_dir: Path,
+    configured_drive_root: Path,
+    explicit_drive_run_dir: bool,
+) -> Path:
+    if drive_run_dir.exists():
+        return drive_run_dir
+    if not explicit_drive_run_dir or configured_drive_root.exists():
+        return configured_drive_root
+    for parent in drive_run_dir.parents:
+        if parent.exists():
+            return parent
+    return configured_drive_root
+
+
 class _LlamaCppConverter:
     """ConverterBackend wrapping a local llama.cpp checkout (`convert_hf_to_gguf.py` + `llama-quantize`)."""
 
-    def __init__(self, llama_cpp_dir: Path, quantize_bin: str | None = None) -> None:
+    def __init__(
+        self,
+        llama_cpp_dir: Path,
+        quantize_bin: str | None = None,
+        staging_dir: Path | None = None,
+    ) -> None:
         self.llama_cpp_dir = Path(llama_cpp_dir)
         self.convert_script = self.llama_cpp_dir / "convert_hf_to_gguf.py"
         if not self.convert_script.is_file():
@@ -436,6 +525,11 @@ class _LlamaCppConverter:
             raise FileNotFoundError("llama-quantize binary not found on PATH or inside --llama-cpp-dir")
 
         self.quantize_bin = resolved_quant
+        self.staging_dir = (
+            Path(staging_dir)
+            if staging_dir is not None
+            else Path(tempfile.gettempdir()) / "aiinfra_gguf_staging"
+        )
         self.name = "llama.cpp"
         rev_proc = subprocess.run(
             ["git", "-C", str(self.llama_cpp_dir), "rev-parse", "--short", "HEAD"],
@@ -446,10 +540,11 @@ class _LlamaCppConverter:
         self.version = rev_proc.stdout.strip() if rev_proc.returncode == 0 and rev_proc.stdout.strip() else "unknown"
         self._f16_cache: Path | None = None
 
-    def _ensure_f16_gguf(self, merged_dir: Path, output_dir: Path) -> Path:
+    def _ensure_f16_gguf(self, merged_dir: Path) -> Path:
         if self._f16_cache is not None and self._f16_cache.is_file():
             return self._f16_cache
-        f16_path = output_dir / f"{merged_dir.name}-F16.gguf"
+        self.staging_dir.mkdir(parents=True, exist_ok=True)
+        f16_path = self.staging_dir / f"{merged_dir.name}-F16.gguf"
         proc = subprocess.run(
             [
                 sys.executable,
@@ -472,7 +567,7 @@ class _LlamaCppConverter:
         return f16_path
 
     def convert_language_gguf(self, merged_dir: Path, output_dir: Path, quant: str) -> Path:
-        f16_path = self._ensure_f16_gguf(merged_dir, output_dir)
+        f16_path = self._ensure_f16_gguf(merged_dir)
         out_path = output_dir / f"{merged_dir.name}-{quant}.gguf"
         proc = subprocess.run(
             [self.quantize_bin, str(f16_path), str(out_path), quant],
@@ -508,6 +603,13 @@ class _LlamaCppConverter:
                 f"mmproj conversion unsupported or failed: {proc.stderr.strip() or proc.stdout.strip()}"
             )
         return mmproj_path
+
+    def cleanup_intermediates(self) -> None:
+        if self._f16_cache is not None and self._f16_cache.exists():
+            self._f16_cache.unlink()
+        self._f16_cache = None
+        if self.staging_dir.is_dir() and not any(self.staging_dir.iterdir()):
+            self.staging_dir.rmdir()
 
 
 @app.command("preflight")
@@ -802,7 +904,12 @@ def train_cmd(
 
     if not cpu_micro_smoke:
         try:
-            probe = probe_hardware(temp_dir=resolved_work, drive_dir=resolved_drive_run)
+            drive_probe_anchor = _resolve_train_drive_probe_anchor(
+                drive_run_dir=resolved_drive_run,
+                configured_drive_root=Path(run_cfg.storage.drive_root),
+                explicit_drive_run_dir=(drive_run_dir is not None),
+            )
+            probe = probe_hardware(temp_dir=resolved_work, drive_dir=drive_probe_anchor)
             validate_hardware_against_profile(probe, run_cfg.hardware, run_cfg.storage)
         except HardwareMismatchError as exc:
             typer.echo(f"Hardware/storage guard failed: {exc}", err=True)
@@ -827,8 +934,23 @@ def train_cmd(
             expected_dataset_sha256=dataset_sha256,
         )
 
-    processor = OfflineQwen38Processor()
-    tokenizer = extract_text_tokenizer(processor)
+    cached_backend: _CachedTrainingBackend | None = None
+    try:
+        if cpu_micro_smoke:
+            processor: Any = OfflineQwen38Processor()
+        else:
+            cached_backend = _CachedTrainingBackend(get_backend(run_cfg.model.backend))
+            _, processor = cached_backend.load_model_and_tokenizer(run_cfg)
+        tokenizer = extract_text_tokenizer(processor)
+        raw_pad_id = getattr(tokenizer, "pad_token_id", None)
+        if raw_pad_id is None:
+            raw_pad_id = getattr(tokenizer, "eos_token_id", None)
+        if raw_pad_id is None or isinstance(raw_pad_id, bool):
+            raise ValueError("Loaded tokenizer must define an integer pad_token_id or eos_token_id")
+        pad_token_id = int(raw_pad_id)
+    except Exception as exc:
+        typer.echo(f"Failed loading model/tokenizer backend: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
     try:
         if data_dir is not None and (data_dir / "train.jsonl").is_file():
@@ -841,7 +963,7 @@ def train_cmd(
             build_datasets(
                 samples=raw_samples,
                 config=run_cfg.data,
-                token_counter=lambda sample: len(tokenizer.encode(render_qwen38_text(sample)[0])),
+                token_counter=lambda sample: _count_sample_tokens(sample, tokenizer),
                 max_seq_length=run_cfg.stage.max_seq_length,
                 output_dir=prep_dir,
             )
@@ -878,7 +1000,7 @@ def train_cmd(
             result = run_cpu_micro_sft(
                 model=micro_model,
                 examples=train_examples,
-                pad_token_id=tokenizer.pad_token_id,
+                pad_token_id=pad_token_id,
                 config=run_cfg,
                 work_dir=resolved_work,
                 total_steps=micro_steps,
@@ -892,9 +1014,10 @@ def train_cmd(
                 train_examples=train_examples,
                 eval_examples=val_examples,
                 work_dir=resolved_work,
-                pad_token_id=tokenizer.pad_token_id,
+                pad_token_id=pad_token_id,
                 resume_from=resolved_resume,
                 on_checkpoint_saved=_on_ckpt_saved if sync_to_drive else None,
+                backend=cached_backend,
             )
     except Exception as exc:
         typer.echo(f"Training failed: {exc}", err=True)
@@ -1335,7 +1458,7 @@ def export_cmd(
     resolved_adapter = adapter_dir
     if resolved_adapter is None:
         resolved_adapter = resolve_and_verify_checkpoint(
-            drive_run_dir=_default_drive_run_dir(run_cfg),
+            drive_run_dir=resolved_drive / "checkpoints" / run_cfg.stage.run_name,
             expected_base_revision=run_cfg.model.revision,
             expected_config_sha256=_compute_config_sha256(run_cfg),
             expected_dataset_sha256=_resolve_dataset_sha256(run_cfg),
@@ -1381,8 +1504,12 @@ def export_cmd(
         )
         raise typer.Exit(code=1)
 
+    converter = None
     try:
-        converter = _LlamaCppConverter(llama_cpp_dir=llama_cpp_dir)
+        converter = _LlamaCppConverter(
+            llama_cpp_dir=llama_cpp_dir,
+            staging_dir=resolved_work / "gguf_staging",
+        )
         export_report = export_gguf_and_mmproj(
             merged_dir=target_merged,
             output_dir=target_export,
@@ -1394,6 +1521,13 @@ def export_cmd(
     except Exception as exc:
         typer.echo(f"GGUF export failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
+    finally:
+        if (
+            cfg_export.cleanup_intermediates
+            and converter is not None
+            and hasattr(converter, "cleanup_intermediates")
+        ):
+            converter.cleanup_intermediates()
 
     typer.echo(
         json.dumps(

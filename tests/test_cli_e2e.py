@@ -1,19 +1,29 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
+import torch
 from typer.testing import CliRunner
 
+import aiinfra.cli as cli_mod
 from aiinfra.cli import app
+from aiinfra.colab_runners.hardware import HardwareProbe
 from aiinfra.colab_runners.notebook_gen import build_colab_notebook_dict
 from aiinfra.config_schema import ColabTrainPinsConfig, load_yaml_model
 from aiinfra.data_pipeline.schema import DatasetManifest
 from aiinfra.evaluation.compare import ModelEvalSnapshot, SelectionDecision
 from aiinfra.evaluation.runner import EvalReport
+from aiinfra.export.merger import verify_merged_multimodal_dir
+from aiinfra.templates.qwen38 import OfflineQwen38Tokenizer
+from aiinfra.training.backends import TrainableParamReport
+from aiinfra.training.sft import SftRunResult, _save_safetensors_file
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONFIGS_DIR = REPO_ROOT / "configs"
@@ -601,3 +611,383 @@ def test_cli_generate_notebook_check_and_colab_launch_dry_run(tmp_path: Path) ->
     nb_source = "\n".join("".join(cell.get("source", [])) for cell in nb_dict["cells"])
     for expected_flag in ("--data", "--stage", "--model", "--hardware", "--storage"):
         assert expected_flag in nb_source
+
+
+def test_cli_train_real_sft_uses_backend_tokenizer_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_tok = OfflineQwen38Tokenizer()
+    token_offset = 10_000
+
+    class _MockRealQwen38Tokenizer:
+        pad_token_id = 151643
+        eos_token_id = 151645
+        vocab_size = 151936
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [tid + token_offset for tid in base_tok.encode(text, add_special_tokens=add_special_tokens)]
+
+        def decode(self, token_ids: list[int], skip_special_tokens: bool = False) -> str:
+            unshifted = [tid - token_offset if tid >= token_offset else tid for tid in token_ids]
+            return base_tok.decode(unshifted, skip_special_tokens=skip_special_tokens)
+
+        def apply_chat_template(
+            self,
+            messages: Any,
+            *,
+            tools: Any = None,
+            tokenize: bool = True,
+            add_generation_prompt: bool = False,
+            enable_thinking: bool = True,
+            return_assistant_tokens_mask: bool = False,
+            return_dict: bool = False,
+        ) -> Any:
+            out = base_tok.apply_chat_template(
+                messages,
+                tools=tools,
+                tokenize=tokenize,
+                add_generation_prompt=add_generation_prompt,
+                enable_thinking=enable_thinking,
+                return_assistant_tokens_mask=return_assistant_tokens_mask,
+                return_dict=return_dict,
+            )
+            if not tokenize:
+                return out
+            if isinstance(out, dict):
+                out["input_ids"] = [tid + token_offset for tid in out["input_ids"]]
+                return out
+            return [tid + token_offset for tid in out]
+
+    mock_processor = SimpleNamespace(tokenizer=_MockRealQwen38Tokenizer())
+
+    class _FakeGpuBackend:
+        name = "unsloth"
+
+        def __init__(self) -> None:
+            self.load_calls = 0
+
+        def load_model_and_tokenizer(self, config: Any) -> tuple[Any, Any]:
+            del config
+            self.load_calls += 1
+            return SimpleNamespace(tag="fake_27b_model"), mock_processor
+
+        def apply_lora(self, model: Any, config: Any) -> tuple[Any, list[str], TrainableParamReport]:
+            del model, config
+            return (
+                SimpleNamespace(tag="fake_peft"),
+                ["model.language_model.layers.0.linear_attn.in_proj_qkv"],
+                TrainableParamReport(
+                    trainable_param_count=128,
+                    total_param_count=1024,
+                    trainable_param_names=["model.language_model.layers.0.linear_attn.in_proj_qkv.lora_A"],
+                    vision_trainable_params=[],
+                    deltanet_layers_covered=[0],
+                    attention_layers_covered=[1],
+                    mlp_layers_covered=[0, 1],
+                ),
+            )
+
+    fake_backend = _FakeGpuBackend()
+    monkeypatch.setattr(cli_mod, "get_backend", lambda name: fake_backend)
+    monkeypatch.setattr(
+        cli_mod,
+        "probe_hardware",
+        lambda temp_dir, drive_dir=None: HardwareProbe(
+            gpu_name="NVIDIA RTX PRO 6000 Blackwell (G4)",
+            gpu_vram_gb=96.0,
+            host_ram_gb=128.0,
+            temp_disk_free_gb=300.0,
+            drive_free_gb=250.0,
+        ),
+    )
+
+    captured: dict[str, Any] = {}
+
+    def _fake_run_sft(
+        *,
+        config: Any,
+        train_examples: Any,
+        eval_examples: Any,
+        work_dir: Path,
+        pad_token_id: int,
+        resume_from: Path | None = None,
+        on_checkpoint_saved: Any = None,
+        backend: Any = None,
+    ) -> SftRunResult:
+        del resume_from, on_checkpoint_saved
+        # Simulate run_sft loading model/tokenizer from the passed cached backend.
+        backend.load_model_and_tokenizer(config)
+        captured["pad_token_id"] = pad_token_id
+        captured["train_examples"] = train_examples
+        captured["eval_examples"] = eval_examples
+        captured["backend"] = backend
+        manifest_path = work_dir / "run_manifest.json"
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text("{}", encoding="utf-8")
+        return SftRunResult(
+            run_id=config.stage.run_name,
+            global_step=2,
+            final_loss=0.42,
+            final_lr=2e-5,
+            checkpoint_dirs=[],
+            manifest_path=str(manifest_path),
+            verification_level="mock_only",
+        )
+
+    monkeypatch.setattr(cli_mod, "run_sft", _fake_run_sft)
+
+    work_dir = tmp_path / "gpu_train_work"
+    res = runner.invoke(
+        app,
+        [
+            "train",
+            "--model",
+            str(CONFIGS_DIR / "models" / "qwen38_27b_official.yaml"),
+            "--hardware",
+            str(CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml"),
+            "--storage",
+            str(CONFIGS_DIR / "storage" / "drive_primary.yaml"),
+            "--data",
+            str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--work-dir",
+            str(work_dir),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert fake_backend.load_calls == 1
+    assert captured["pad_token_id"] == 151643
+    assert len(captured["train_examples"]) > 0
+    for ex in captured["train_examples"]:
+        assert all(tid >= token_offset for tid in ex.input_ids)
+        assert any(lbl >= token_offset for lbl in ex.labels if lbl != -100)
+
+
+def test_cli_train_fresh_run_probes_existing_drive_root_anchor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    drive_root = tmp_path / "mounted_drive"
+    drive_root.mkdir()
+    assert not (drive_root / "checkpoints" / "sft_smoke").exists()
+
+    storage_yaml = tmp_path / "storage_fresh.yaml"
+    storage_yaml.write_text(
+        (
+            f'drive_root: "{drive_root.as_posix()}"\n'
+            f'temp_work_root: "{(tmp_path / "work").as_posix()}"\n'
+            "min_drive_free_gb: 100.0\n"
+            "hf_publish:\n"
+            "  enabled: false\n"
+            "  repo_id: null\n"
+            "  private: true\n"
+        ),
+        encoding="utf-8",
+    )
+
+    probed_drive_dirs: list[Path | None] = []
+
+    def _recording_probe(temp_dir: Path, drive_dir: Path | None = None) -> HardwareProbe:
+        del temp_dir
+        probed_drive_dirs.append(drive_dir)
+        return HardwareProbe(
+            gpu_name="NVIDIA RTX PRO 6000 Blackwell (G4)",
+            gpu_vram_gb=96.0,
+            host_ram_gb=128.0,
+            temp_disk_free_gb=300.0,
+            drive_free_gb=12.0,
+        )
+
+    monkeypatch.setattr(cli_mod, "probe_hardware", _recording_probe)
+
+    res = runner.invoke(
+        app,
+        [
+            "train",
+            "--model",
+            str(CONFIGS_DIR / "models" / "qwen38_27b_official.yaml"),
+            "--hardware",
+            str(CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml"),
+            "--storage",
+            str(storage_yaml),
+            "--data",
+            str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+        ],
+    )
+    assert res.exit_code != 0
+    assert probed_drive_dirs == [drive_root]
+    assert "drive" in res.output.lower()
+
+
+def test_cli_export_stages_f16_in_work_dir_cleans_intermediates_and_honors_drive_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_dir = tmp_path / "base_qwen38"
+    base_dir.mkdir(parents=True)
+    (base_dir / "config.json").write_text('{"model_type":"qwen3_8"}', encoding="utf-8")
+    (base_dir / "tokenizer_config.json").write_text(
+        '{"chat_template":"{% for m in messages %}{{ m.content }}{% endfor %}"}',
+        encoding="utf-8",
+    )
+    (base_dir / "preprocessor_config.json").write_text('{"processor_class":"Qwen3_8Processor"}', encoding="utf-8")
+    _save_safetensors_file(
+        {
+            "model.language_model.layers.0.linear_attn.in_proj_qkv.weight": torch.ones((2, 2)),
+            "visual.blocks.0.attn.qkv.weight": torch.ones((2, 2)),
+        },
+        base_dir / "model.safetensors",
+    )
+
+    custom_drive = tmp_path / "custom_drive"
+    drive_ckpt_run = custom_drive / "checkpoints" / "sft_smoke"
+    local_ckpt = _create_valid_adapter_checkpoint(tmp_path / "local_ckpt" / "checkpoint-10", step=10)
+    sync_res = runner.invoke(
+        app,
+        [
+            "sync",
+            "--model",
+            str(CONFIGS_DIR / "models" / "qwen38_27b_official.yaml"),
+            "--hardware",
+            str(CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml"),
+            "--storage",
+            str(CONFIGS_DIR / "storage" / "drive_primary.yaml"),
+            "--data",
+            str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--local-ckpt-dir",
+            str(local_ckpt),
+            "--drive-run-dir",
+            str(drive_ckpt_run),
+            "--step",
+            "10",
+        ],
+    )
+    assert sync_res.exit_code == 0, sync_res.output
+
+    llama_cpp_dir = tmp_path / "llama.cpp"
+    llama_cpp_dir.mkdir()
+    (llama_cpp_dir / "convert_hf_to_gguf.py").write_text("# stub\n", encoding="utf-8")
+    quantize_bin = llama_cpp_dir / "llama-quantize"
+    quantize_bin.write_text("# stub\n", encoding="utf-8")
+
+    def _fake_merge(base_model_dir: Path, adapter_dir: Path, output_dir: Path):
+        assert adapter_dir == drive_ckpt_run / "checkpoint-10"
+        shutil.copytree(base_model_dir, output_dir, dirs_exist_ok=True)
+        return verify_merged_multimodal_dir(output_dir)
+
+    monkeypatch.setattr(cli_mod, "merge_lora_preserving_multimodal", _fake_merge)
+
+    seen_f16_outfiles: list[Path] = []
+    real_subprocess_run = subprocess.run
+
+    def _fake_subprocess_run(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if len(cmd) >= 2 and Path(cmd[0]).name == "git":
+            return subprocess.CompletedProcess(cmd, 0, stdout="b4812abc\n", stderr="")
+        if len(cmd) >= 4 and Path(cmd[1]).name == "convert_hf_to_gguf.py":
+            outfile = Path(cmd[cmd.index("--outfile") + 1])
+            outfile.parent.mkdir(parents=True, exist_ok=True)
+            if "--mmproj" in cmd:
+                outfile.write_bytes(b"MMPROJ-F16")
+            else:
+                seen_f16_outfiles.append(outfile)
+                outfile.write_bytes(b"INTERMEDIATE-F16-GGUF")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd and Path(cmd[0]) == quantize_bin:
+            in_f16 = Path(cmd[1])
+            out_quant = Path(cmd[2])
+            assert in_f16.is_file()
+            out_quant.parent.mkdir(parents=True, exist_ok=True)
+            out_quant.write_bytes(f"QUANT-{cmd[3]}".encode("utf-8"))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return real_subprocess_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(cli_mod.subprocess, "run", _fake_subprocess_run)
+
+    work_cleanup = tmp_path / "work_cleanup"
+    res_cleanup = runner.invoke(
+        app,
+        [
+            "export",
+            "--export",
+            str(CONFIGS_DIR / "export" / "export_v1.yaml"),
+            "--drive-dir",
+            str(custom_drive),
+            "--work-dir",
+            str(work_cleanup),
+            "--base-model-dir",
+            str(base_dir),
+            "--llama-cpp-dir",
+            str(llama_cpp_dir),
+            "--host-ram-gb",
+            "128.0",
+            "--gpu-vram-gb",
+            "96.0",
+            "--temp-disk-free-gb",
+            "200.0",
+            "--drive-free-gb",
+            "200.0",
+        ],
+    )
+    assert res_cleanup.exit_code == 0, res_cleanup.output
+    payload_cleanup = json.loads(res_cleanup.output)
+    assert payload_cleanup["status"] == "exported_pending_real_load_smoke"
+    assert payload_cleanup["export_report"]["verified"] is False
+
+    export_drive_dir = custom_drive / "exports" / "sft_smoke"
+    assert (export_drive_dir / "export_report.json").is_file()
+    drive_names = {p.name for p in export_drive_dir.iterdir()}
+    assert "merged_bf16-Q4_K_M.gguf" in drive_names
+    assert "merged_bf16-IQ3_M.gguf" in drive_names
+    assert "mmproj-merged_bf16-F16.gguf" in drive_names
+    assert "merged_bf16-F16.gguf" not in drive_names
+
+    assert len(seen_f16_outfiles) == 1
+    assert seen_f16_outfiles[0].is_relative_to(work_cleanup)
+    assert not seen_f16_outfiles[0].exists()
+
+    # With cleanup_intermediates=False, intermediate F16 GGUF stays in work_dir staging (never Drive).
+    no_cleanup_yaml = tmp_path / "export_keep_intermediates.yaml"
+    no_cleanup_yaml.write_text(
+        (CONFIGS_DIR / "export" / "export_v1.yaml")
+        .read_text(encoding="utf-8")
+        .replace("cleanup_intermediates: true", "cleanup_intermediates: false"),
+        encoding="utf-8",
+    )
+    seen_f16_outfiles.clear()
+    work_keep = tmp_path / "work_keep"
+    export_keep_dir = tmp_path / "exports_keep"
+    res_keep = runner.invoke(
+        app,
+        [
+            "export",
+            "--export",
+            str(no_cleanup_yaml),
+            "--drive-dir",
+            str(custom_drive),
+            "--work-dir",
+            str(work_keep),
+            "--output-dir",
+            str(export_keep_dir),
+            "--base-model-dir",
+            str(base_dir),
+            "--llama-cpp-dir",
+            str(llama_cpp_dir),
+            "--host-ram-gb",
+            "128.0",
+            "--gpu-vram-gb",
+            "96.0",
+            "--temp-disk-free-gb",
+            "250.0",
+            "--drive-free-gb",
+            "200.0",
+        ],
+    )
+    assert res_keep.exit_code == 0, res_keep.output
+    assert len(seen_f16_outfiles) == 1
+    assert seen_f16_outfiles[0].is_relative_to(work_keep)
+    assert seen_f16_outfiles[0].is_file()
+    assert not (export_keep_dir / "merged_bf16-F16.gguf").exists()
+
