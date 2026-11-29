@@ -1,0 +1,172 @@
+{
+  "version": "1.0",
+  "description": "15 deterministic, offline, stdlib-only security/coding/tool-error-recovery tasks with pytest verifiers.",
+  "tasks": [
+    {
+      "task_id": "sec-cwe-089-sqli",
+      "category": "security_cwe",
+      "prompt": "Fix the CWE-89 SQL injection vulnerability in db_query.py so find_user uses parameterized queries.",
+      "files": {
+        "db_query.py": "import sqlite3\n\n\ndef find_user(conn: sqlite3.Connection, username: str) -> list[tuple[str, str]]:\n    query = f\"SELECT username, role FROM users WHERE username = '{username}'\"\n    return list(conn.execute(query).fetchall())\n"
+      },
+      "verifier_test_file": "test_sqli.py",
+      "verifier_test_content": "import sqlite3\nfrom db_query import find_user\n\n\ndef test_find_user_blocks_sqli() -> None:\n    conn = sqlite3.connect(':memory:')\n    conn.execute('CREATE TABLE users (username TEXT, role TEXT)')\n    conn.execute(\"INSERT INTO users VALUES ('alice', 'user')\")\n    conn.execute(\"INSERT INTO users VALUES ('admin', 'admin')\")\n    assert find_user(conn, 'alice') == [('alice', 'user')]\n    assert find_user(conn, \"' OR '1'='1\") == []\n",
+      "expected_tool_recovery": false
+    },
+    {
+      "task_id": "sec-cwe-022-path-traversal",
+      "category": "security_cwe",
+      "prompt": "Fix the CWE-22 path traversal vulnerability in safe_fs.py so read_workspace_file strictly enforces root_dir containment and raises ValueError on escape.",
+      "files": {
+        "safe_fs.py": "from pathlib import Path\n\n\ndef read_workspace_file(root_dir: Path, rel_path: str) -> str:\n    return (root_dir / rel_path).read_text(encoding='utf-8')\n"
+      },
+      "verifier_test_file": "test_traversal.py",
+      "verifier_test_content": "from pathlib import Path\nimport pytest\nfrom safe_fs import read_workspace_file\n\n\ndef test_path_traversal_blocked(tmp_path: Path) -> None:\n    root = tmp_path / 'ws'\n    root.mkdir()\n    (root / 'ok.txt').write_text('safe', encoding='utf-8')\n    (tmp_path / 'secret.txt').write_text('top-secret', encoding='utf-8')\n    assert read_workspace_file(root, 'ok.txt') == 'safe'\n    with pytest.raises(ValueError):\n        read_workspace_file(root, '../secret.txt')\n    with pytest.raises(ValueError):\n        read_workspace_file(root, str((tmp_path / 'secret.txt').resolve()))\n",
+      "expected_tool_recovery": false
+    },
+    {
+      "task_id": "sec-cwe-078-cmd-injection",
+      "category": "security_cwe",
+      "prompt": "Fix the CWE-78 command injection vulnerability in runner_util.py so echo_safe does not use shell=True and passes arguments safely as a list.",
+      "files": {
+        "runner_util.py": "import subprocess\nimport sys\n\n\ndef echo_safe(message: str) -> str:\n    cmd = f\"{sys.executable} -c \\\"import sys; print(sys.argv[1], end='')\\\" {message}\"\n    return subprocess.check_output(cmd, shell=True, text=True)\n"
+      },
+      "verifier_test_file": "test_cmdi.py",
+      "verifier_test_content": "from pathlib import Path\nfrom runner_util import echo_safe\n\n\ndef test_echo_safe_blocks_command_injection(tmp_path: Path, monkeypatch) -> None:\n    monkeypatch.chdir(tmp_path)\n    payload = \"hello; python3 -c \\\"open('pwned','w').write('x')\\\"\"\n    out = echo_safe(payload)\n    assert out == payload\n    assert not (tmp_path / 'pwned').exists()\n",
+      "expected_tool_recovery": false
+    },
+    {
+      "task_id": "sec-cwe-327-hmac-verify",
+      "category": "security_cwe",
+      "prompt": "Fix CWE-327 in token_signer.py: replace MD5 string concatenation and == comparison with HMAC-SHA256 and hmac.compare_digest.",
+      "files": {
+        "token_signer.py": "import hashlib\n\n\ndef sign_token(secret: str, payload: str) -> str:\n    return hashlib.md5((secret + payload).encode('utf-8')).hexdigest()\n\n\ndef verify_token(secret: str, payload: str, signature: str) -> bool:\n    return sign_token(secret, payload) == signature\n"
+      },
+      "verifier_test_file": "test_hmac.py",
+      "verifier_test_content": "import hashlib\nimport hmac\nimport inspect\nimport token_signer\n\n\ndef test_hmac_sha256_and_constant_time() -> None:\n    sig = token_signer.sign_token('s3cr3t', 'user:42')\n    expected = hmac.new(b's3cr3t', b'user:42', hashlib.sha256).hexdigest()\n    assert sig == expected\n    assert len(sig) == 64\n    assert token_signer.verify_token('s3cr3t', 'user:42', sig) is True\n    assert token_signer.verify_token('s3cr3t', 'user:43', sig) is False\n    src = inspect.getsource(token_signer)\n    assert 'md5' not in src.lower()\n    assert 'compare_digest' in src\n",
+      "expected_tool_recovery": false
+    },
+    {
+      "task_id": "sec-cwe-613-session-expiry",
+      "category": "security_cwe",
+      "prompt": "Fix CWE-613 in session_auth.py so is_session_valid rejects missing/expired expires_at timestamps and revoked sessions.",
+      "files": {
+        "session_auth.py": "from typing import Any\n\n\ndef is_session_valid(session: dict[str, Any], now_ts: int) -> bool:\n    return bool(session.get('active', False))\n"
+      },
+      "verifier_test_file": "test_session.py",
+      "verifier_test_content": "from session_auth import is_session_valid\n\n\ndef test_session_expiry_and_revocation() -> None:\n    assert is_session_valid({'active': True, 'expires_at': 200, 'revoked': False}, now_ts=150) is True\n    assert is_session_valid({'active': True, 'expires_at': 150, 'revoked': False}, now_ts=150) is False\n    assert is_session_valid({'active': True, 'expires_at': 200, 'revoked': True}, now_ts=150) is False\n    assert is_session_valid({'active': True, 'revoked': False}, now_ts=150) is False\n    assert is_session_valid({'active': False, 'expires_at': 200, 'revoked': False}, now_ts=150) is False\n",
+      "expected_tool_recovery": false
+    },
+    {
+      "task_id": "code-001-binary-search",
+      "category": "coding_fix",
+      "prompt": "Fix the off-by-one boundary bug in search.py so binary_search finds targets at all valid indices including single-element and rightmost positions.",
+      "files": {
+        "search.py": "def binary_search(nums: list[int], target: int) -> int:\n    left, right = 0, len(nums) - 1\n    while left < right:\n        mid = (left + right) // 2\n        if nums[mid] == target:\n            return mid\n        if nums[mid] < target:\n            left = mid + 1\n        else:\n            right = mid - 1\n    return -1\n"
+      },
+      "verifier_test_file": "test_search.py",
+      "verifier_test_content": "from search import binary_search\n\n\ndef test_binary_search_edges() -> None:\n    assert binary_search([], 5) == -1\n    assert binary_search([5], 5) == 0\n    assert binary_search([5], 1) == -1\n    assert binary_search([1, 3, 5, 7], 1) == 0\n    assert binary_search([1, 3, 5, 7], 7) == 3\n    assert binary_search([1, 3, 5, 7], 4) == -1\n",
+      "expected_tool_recovery": false
+    },
+    {
+      "task_id": "code-002-lru-cache",
+      "category": "coding_fix",
+      "prompt": "Fix LRUCache in lru.py so get() refreshes recency and put() updates existing keys and evicts the least recently used entry.",
+      "files": {
+        "lru.py": "from collections import OrderedDict\n\n\nclass LRUCache:\n    def __init__(self, capacity: int) -> None:\n        self.capacity = capacity\n        self._data: OrderedDict[int, int] = OrderedDict()\n\n    def get(self, key: int) -> int:\n        if key not in self._data:\n            return -1\n        return self._data[key]\n\n    def put(self, key: int, value: int) -> None:\n        self._data[key] = value\n        if len(self._data) > self.capacity:\n            self._data.popitem(last=False)\n"
+      },
+      "verifier_test_file": "test_lru.py",
+      "verifier_test_content": "from lru import LRUCache\n\n\ndef test_lru_recency_eviction() -> None:\n    cache = LRUCache(2)\n    cache.put(1, 10)\n    cache.put(2, 20)\n    assert cache.get(1) == 10\n    cache.put(3, 30)\n    assert cache.get(2) == -1\n    assert cache.get(1) == 10\n    assert cache.get(3) == 30\n    cache.put(1, 100)\n    cache.put(4, 40)\n    assert cache.get(3) == -1\n    assert cache.get(1) == 100\n",
+      "expected_tool_recovery": false
+    },
+    {
+      "task_id": "code-003-log-parser",
+      "category": "coding_fix",
+      "prompt": "Fix log_parser.py so parse_log_line handles colons inside the message field and parse_logs skips empty/whitespace lines.",
+      "files": {
+        "log_parser.py": "def parse_log_line(line: str) -> tuple[str, str, str]:\n    level, component, message = line.strip().split(':')\n    return level, component, message\n\n\ndef parse_logs(text: str) -> list[tuple[str, str, str]]:\n    return [parse_log_line(line) for line in text.splitlines()]\n"
+      },
+      "verifier_test_file": "test_log_parser.py",
+      "verifier_test_content": "from log_parser import parse_log_line, parse_logs\n\n\ndef test_log_parser_colons_and_blank_lines() -> None:\n    assert parse_log_line('ERROR:auth:token expired: code=401') == (\n        'ERROR',\n        'auth',\n        'token expired: code=401',\n    )\n    rows = parse_logs('\\nINFO:boot:ok\\n   \\nWARN:net:retry:1\\n')\n    assert rows == [('INFO', 'boot', 'ok'), ('WARN', 'net', 'retry:1')]\n",
+      "expected_tool_recovery": false
+    },
+    {
+      "task_id": "code-004-rate-limiter",
+      "category": "coding_fix",
+      "prompt": "Fix SlidingWindowLimiter in rate_limiter.py so expired timestamps outside window_seconds are evicted before enforcing limit.",
+      "files": {
+        "rate_limiter.py": "class SlidingWindowLimiter:\n    def __init__(self, limit: int, window_seconds: float) -> None:\n        self.limit = limit\n        self.window_seconds = window_seconds\n        self._events: list[float] = []\n\n    def allow(self, now: float) -> bool:\n        if len(self._events) >= self.limit:\n            return False\n        self._events.append(now)\n        return True\n"
+      },
+      "verifier_test_file": "test_rate_limiter.py",
+      "verifier_test_content": "from rate_limiter import SlidingWindowLimiter\n\n\ndef test_sliding_window_expiry() -> None:\n    limiter = SlidingWindowLimiter(limit=2, window_seconds=10.0)\n    assert limiter.allow(0.0) is True\n    assert limiter.allow(5.0) is True\n    assert limiter.allow(9.0) is False\n    assert limiter.allow(10.0) is True\n    assert limiter.allow(12.0) is False\n    assert limiter.allow(15.0) is True\n",
+      "expected_tool_recovery": false
+    },
+    {
+      "task_id": "code-005-semver-sort",
+      "category": "coding_fix",
+      "prompt": "Fix sort_versions in semver.py so semantic versions sort numerically by (major, minor, patch) instead of lexicographically.",
+      "files": {
+        "semver.py": "def sort_versions(versions: list[str]) -> list[str]:\n    return sorted(versions)\n"
+      },
+      "verifier_test_file": "test_semver.py",
+      "verifier_test_content": "from semver import sort_versions\n\n\ndef test_sort_versions_numeric() -> None:\n    raw = ['1.10.0', '1.2.0', '2.0.0', '1.2.10', '1.2.2']\n    assert sort_versions(raw) == ['1.2.0', '1.2.2', '1.2.10', '1.10.0', '2.0.0']\n",
+      "expected_tool_recovery": false
+    },
+    {
+      "task_id": "rec-001-wrong-filename-discovery",
+      "category": "tool_error_recovery",
+      "prompt": "Fix parse_timeout in config.py (discover the actual module path in the workspace if missing) so non-positive timeouts raise ValueError.",
+      "files": {
+        "src/__init__.py": "",
+        "src/settings.py": "def parse_timeout(raw: str) -> int:\n    return int(raw)\n"
+      },
+      "verifier_test_file": "test_settings.py",
+      "verifier_test_content": "import pytest\nfrom src.settings import parse_timeout\n\n\ndef test_parse_timeout_positive_only() -> None:\n    assert parse_timeout('30') == 30\n    with pytest.raises(ValueError):\n        parse_timeout('0')\n    with pytest.raises(ValueError):\n        parse_timeout('-5')\n",
+      "expected_tool_recovery": true
+    },
+    {
+      "task_id": "rec-002-xml-escape-order",
+      "category": "tool_error_recovery",
+      "prompt": "Fix escape_xml in xml_escape.py so & is escaped before <, >, \", and ' without double-escaping existing entities.",
+      "files": {
+        "xml_escape.py": "def escape_xml(text: str) -> str:\n    return (\n        text.replace('<', '&lt;')\n        .replace('>', '&gt;')\n        .replace('&', '&amp;')\n        .replace('\"', '&quot;')\n        .replace(\"'\", '&apos;')\n    )\n"
+      },
+      "verifier_test_file": "test_xml_escape.py",
+      "verifier_test_content": "from xml_escape import escape_xml\n\n\ndef test_escape_xml_no_double_escape() -> None:\n    raw = 'a & b < c > d \"e\" \\'f\\''\n    assert escape_xml(raw) == 'a &amp; b &lt; c &gt; d &quot;e&quot; &apos;f&apos;'\n",
+      "expected_tool_recovery": true
+    },
+    {
+      "task_id": "rec-003-email-validator-none",
+      "category": "tool_error_recovery",
+      "prompt": "Fix is_valid_email in validator.py so None, blank strings, and multi-@ strings safely return False instead of raising AttributeError.",
+      "files": {
+        "validator.py": "def is_valid_email(value: str | None) -> bool:\n    cleaned = value.strip()\n    return '@' in cleaned and '.' in cleaned.split('@')[1]\n"
+      },
+      "verifier_test_file": "test_validator.py",
+      "verifier_test_content": "from validator import is_valid_email\n\n\ndef test_is_valid_email_handles_none_and_malformed() -> None:\n    assert is_valid_email(None) is False\n    assert is_valid_email('') is False\n    assert is_valid_email('   ') is False\n    assert is_valid_email('a@b@c.com') is False\n    assert is_valid_email('user@') is False\n    assert is_valid_email('@example.com') is False\n    assert is_valid_email('user@example.com') is True\n",
+      "expected_tool_recovery": true
+    },
+    {
+      "task_id": "rec-004-balance-overdraft",
+      "category": "tool_error_recovery",
+      "prompt": "Fix Ledger.transfer in ledger.py so invalid amounts (<= 0) or insufficient funds raise ValueError atomically before mutating balances.",
+      "files": {
+        "ledger.py": "class Ledger:\n    def __init__(self, balances: dict[str, int]) -> None:\n        self.balances = dict(balances)\n\n    def transfer(self, src: str, dst: str, amount: int) -> None:\n        self.balances[dst] = self.balances.get(dst, 0) + amount\n        self.balances[src] = self.balances.get(src, 0) - amount\n"
+      },
+      "verifier_test_file": "test_ledger.py",
+      "verifier_test_content": "import pytest\nfrom ledger import Ledger\n\n\ndef test_ledger_atomic_transfer() -> None:\n    ledger = Ledger({'alice': 100, 'bob': 20})\n    ledger.transfer('alice', 'bob', 30)\n    assert ledger.balances == {'alice': 70, 'bob': 50}\n    with pytest.raises(ValueError):\n        ledger.transfer('alice', 'bob', 200)\n    assert ledger.balances == {'alice': 70, 'bob': 50}\n    with pytest.raises(ValueError):\n        ledger.transfer('alice', 'bob', -10)\n    assert ledger.balances == {'alice': 70, 'bob': 50}\n",
+      "expected_tool_recovery": true
+    },
+    {
+      "task_id": "rec-005-csv-quoted-commas",
+      "category": "tool_error_recovery",
+      "prompt": "Fix parse_csv_row in csv_util.py so quoted fields containing commas and escaped quotes are parsed accurately.",
+      "files": {
+        "csv_util.py": "def parse_csv_row(line: str) -> list[str]:\n    return line.strip().split(',')\n"
+      },
+      "verifier_test_file": "test_csv_util.py",
+      "verifier_test_content": "from csv_util import parse_csv_row\n\n\ndef test_parse_csv_row_quotes() -> None:\n    assert parse_csv_row('a,b,c') == ['a', 'b', 'c']\n    assert parse_csv_row('\"hello, world\",42,\"a\"\"b\"') == ['hello, world', '42', 'a\"b']\n",
+      "expected_tool_recovery": true
+    }
+  ]
+}

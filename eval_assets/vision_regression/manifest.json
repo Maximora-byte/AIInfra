@@ -1,0 +1,66 @@
+{
+  "version": "1.0",
+  "description": "Deterministic synthetic vision regression fixtures for verifying preserved multimodal projector (mmproj) and image preprocessing paths.",
+  "cases": [
+    {
+      "case_id": "vision_error_screenshot",
+      "image_path": "error_screenshot.png",
+      "sha256": "63bb60ad4453b775004413f9f3e7f841cf5467a7c03c45cf1a21d6d2e8a0cbcd",
+      "width": 760,
+      "height": 260,
+      "prompt": "Read the traceback screenshot and state the file name, error type, and CWE code.",
+      "expected_substrings": [
+        "auth.py",
+        "ValueError",
+        "CWE-613"
+      ],
+      "expected_structured": {
+        "file": "auth.py",
+        "error_type": "ValueError",
+        "cwe": "CWE-613"
+      }
+    },
+    {
+      "case_id": "vision_arch_diagram",
+      "image_path": "arch_diagram.png",
+      "sha256": "2b03680a982a0c8effc472faddf93e0204bd7f3adc06c34f1c7550a28287b657",
+      "width": 820,
+      "height": 240,
+      "prompt": "List the four pipeline stages shown in the architecture diagram.",
+      "expected_substrings": [
+        "User Prompt",
+        "Qwen3.8 Agent",
+        "Docker Sandbox",
+        "Pytest Verifier"
+      ],
+      "expected_structured": {
+        "stages": [
+          "User Prompt",
+          "Qwen3.8 Agent",
+          "Docker Sandbox",
+          "Pytest Verifier"
+        ]
+      }
+    },
+    {
+      "case_id": "vision_kv_table",
+      "image_path": "kv_table.png",
+      "sha256": "ee969354334b255dcf9ef1815b3a9f767fe87842a4f0d07ac067693efad3b70c",
+      "width": 600,
+      "height": 280,
+      "prompt": "Extract Model, Quant, VRAM, and Network from the table.",
+      "expected_substrings": [
+        "Qwen3.8-27B",
+        "Q4_K_M",
+        "12 GB",
+        "none"
+      ],
+      "expected_structured": {
+        "Model": "Qwen3.8-27B",
+        "Quant": "Q4_K_M",
+        "VRAM": "12 GB",
+        "Network": "none"
+      }
+    }
+  ]
+}
