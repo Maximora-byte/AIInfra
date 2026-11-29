@@ -555,6 +555,17 @@ def run_cpu_micro_sft(
     )
 
 
+def _unwrap_backend(backend: Any) -> Any:
+    """Unwrap cached backend adapters to inspect the underlying TrainingBackend type."""
+    current = backend
+    for _ in range(4):
+        inner = getattr(current, "unwrapped_backend", None)
+        if inner is None or inner is current:
+            break
+        current = inner
+    return current
+
+
 class _PreTokenizedTorchDataset(torch.utils.data.Dataset[dict[str, list[int]]]):
     """Lightweight dataset exposing pre-tokenized input_ids/attention_mask/labels verbatim."""
 
@@ -677,9 +688,10 @@ def run_sft(
                 final_lr = float(entry["learning_rate"])
                 break
 
+    base_backend = _unwrap_backend(active_backend)
     verification_level = (
         "colab_gpu_run"
-        if isinstance(active_backend, UnslothBackend) and torch.cuda.is_available()
+        if isinstance(base_backend, UnslothBackend) and torch.cuda.is_available()
         else "mock_only"
     )
     manifest = build_run_manifest(

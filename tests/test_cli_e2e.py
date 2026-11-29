@@ -5,7 +5,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -16,14 +16,15 @@ import aiinfra.cli as cli_mod
 from aiinfra.cli import app
 from aiinfra.colab_runners.hardware import HardwareProbe
 from aiinfra.colab_runners.notebook_gen import build_colab_notebook_dict
-from aiinfra.config_schema import ColabTrainPinsConfig, load_yaml_model
-from aiinfra.data_pipeline.schema import DatasetManifest
+from aiinfra.config_schema import ColabTrainPinsConfig, load_run_config, load_yaml_model
+from aiinfra.data_pipeline.schema import CanonicalSample, ChatMessage, DatasetManifest
 from aiinfra.evaluation.compare import ModelEvalSnapshot, SelectionDecision
 from aiinfra.evaluation.runner import EvalReport
 from aiinfra.export.merger import verify_merged_multimodal_dir
-from aiinfra.templates.qwen38 import OfflineQwen38Tokenizer
-from aiinfra.training.backends import TrainableParamReport
-from aiinfra.training.sft import SftRunResult, _save_safetensors_file
+from aiinfra.templates.qwen38 import OfflineQwen38Tokenizer, tokenize_sample_with_labels
+from aiinfra.training.backends import TrainableParamReport, UnslothBackend
+from aiinfra.training.manifest import RunManifest
+from aiinfra.training.sft import SftRunResult, _save_safetensors_file, run_sft
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONFIGS_DIR = REPO_ROOT / "configs"
@@ -990,4 +991,147 @@ def test_cli_export_stages_f16_in_work_dir_cleans_intermediates_and_honors_drive
     assert seen_f16_outfiles[0].is_relative_to(work_keep)
     assert seen_f16_outfiles[0].is_file()
     assert not (export_keep_dir / "merged_bf16-F16.gguf").exists()
+
+
+def test_cached_training_backend_verification_level_unwrapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = load_run_config(
+        model_path=CONFIGS_DIR / "models" / "qwen38_27b_official.yaml",
+        hardware_path=CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml",
+        storage_path=CONFIGS_DIR / "storage" / "drive_primary.yaml",
+        data_path=CONFIGS_DIR / "data" / "smoke_local.yaml",
+        stage_path=CONFIGS_DIR / "stages" / "sft_smoke.yaml",
+    )
+    tok = OfflineQwen38Tokenizer()
+    sample = CanonicalSample(
+        sample_id="unwrap-1",
+        group_id="grp-unwrap-1",
+        source_repo="local/unwrap",
+        source_revision="f8da4afee6ecfe80f98795d2685d1569a5a74a57",
+        domain="coding",
+        enable_thinking=False,
+        messages=[
+            ChatMessage(role="user", content="Ping"),
+            ChatMessage(role="assistant", content="Pong"),
+        ],
+    )
+    examples = [tokenize_sample_with_labels(sample, tok, max_seq_length=256)]
+
+    class _FakeTrainerCallback:
+        pass
+
+    class _FakeSFTConfig:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+    class _FakeSFTTrainer:
+        def __init__(self, **kwargs: Any) -> None:
+            self.state = SimpleNamespace(global_step=1, log_history=[{"learning_rate": 2e-5}])
+
+        def train(self, resume_from_checkpoint: str | None = None) -> SimpleNamespace:
+            del resume_from_checkpoint
+            return SimpleNamespace(global_step=1, training_loss=0.25)
+
+    fake_trl = ModuleType("trl")
+    fake_trl.SFTConfig = _FakeSFTConfig  # type: ignore[attr-defined]
+    fake_trl.SFTTrainer = _FakeSFTTrainer  # type: ignore[attr-defined]
+    fake_transformers = ModuleType("transformers")
+    fake_transformers.TrainerCallback = _FakeTrainerCallback  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "trl", fake_trl)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+
+    dummy_report = TrainableParamReport(
+        trainable_param_count=64,
+        total_param_count=512,
+        trainable_param_names=["model.language_model.layers.0.linear_attn.in_proj_qkv.lora_A"],
+        vision_trainable_params=[],
+        deltanet_layers_covered=[0],
+        attention_layers_covered=[1],
+        mlp_layers_covered=[0, 1],
+    )
+
+    unsloth_backend = UnslothBackend()
+    monkeypatch.setattr(
+        unsloth_backend,
+        "load_model_and_tokenizer",
+        lambda c: (SimpleNamespace(tag="unsloth_model"), SimpleNamespace(tokenizer=tok)),
+    )
+    monkeypatch.setattr(
+        unsloth_backend,
+        "apply_lora",
+        lambda m, c: (
+            SimpleNamespace(tag="unsloth_peft"),
+            ["model.language_model.layers.0.linear_attn.in_proj_qkv"],
+            dummy_report,
+        ),
+    )
+
+    class _FakeNonUnslothBackend:
+        name = "unsloth"
+
+        def load_model_and_tokenizer(self, config: Any) -> tuple[Any, Any]:
+            del config
+            return SimpleNamespace(tag="fake_model"), SimpleNamespace(tokenizer=tok)
+
+        def apply_lora(self, model: Any, config: Any) -> tuple[Any, list[str], TrainableParamReport]:
+            del model, config
+            return (
+                SimpleNamespace(tag="fake_peft"),
+                ["model.language_model.layers.0.linear_attn.in_proj_qkv"],
+                dummy_report,
+            )
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda idx: SimpleNamespace(name="NVIDIA RTX PRO 6000", total_memory=96 * (1024**3)),
+    )
+
+    # 1. _CachedTrainingBackend(UnslothBackend) + CUDA available -> colab_gpu_run
+    cached_unsloth = cli_mod._CachedTrainingBackend(unsloth_backend)
+    assert cached_unsloth.unwrapped_backend is unsloth_backend
+    res_gpu = run_sft(
+        config=cfg,
+        train_examples=examples,
+        eval_examples=[],
+        work_dir=tmp_path / "cached_unsloth_gpu",
+        pad_token_id=tok.pad_token_id,
+        backend=cached_unsloth,
+    )
+    assert res_gpu.verification_level == "colab_gpu_run"
+    manifest_gpu = RunManifest.model_validate_json(
+        Path(res_gpu.manifest_path).read_text(encoding="utf-8")
+    )
+    assert manifest_gpu.verification_level == "colab_gpu_run"
+
+    # 2. _CachedTrainingBackend(non-UnslothBackend) + CUDA available -> mock_only
+    cached_fake = cli_mod._CachedTrainingBackend(_FakeNonUnslothBackend())
+    res_fake = run_sft(
+        config=cfg,
+        train_examples=examples,
+        eval_examples=[],
+        work_dir=tmp_path / "cached_fake_gpu",
+        pad_token_id=tok.pad_token_id,
+        backend=cached_fake,
+    )
+    assert res_fake.verification_level == "mock_only"
+    manifest_fake = RunManifest.model_validate_json(
+        Path(res_fake.manifest_path).read_text(encoding="utf-8")
+    )
+    assert manifest_fake.verification_level == "mock_only"
+
+    # 3. _CachedTrainingBackend(UnslothBackend) + CUDA unavailable -> mock_only
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    res_cpu = run_sft(
+        config=cfg,
+        train_examples=examples,
+        eval_examples=[],
+        work_dir=tmp_path / "cached_unsloth_cpu",
+        pad_token_id=tok.pad_token_id,
+        backend=cached_unsloth,
+    )
+    assert res_cpu.verification_level == "mock_only"
+
 

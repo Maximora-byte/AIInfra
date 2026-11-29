@@ -428,6 +428,10 @@ class _CachedTrainingBackend:
         self.name = inner.name
         self._loaded: tuple[Any, Any] | None = None
 
+    @property
+    def unwrapped_backend(self) -> TrainingBackend:
+        return self._inner
+
     def load_model_and_tokenizer(self, config: RunConfig) -> tuple[Any, Any]:
         if self._loaded is None:
             self._loaded = self._inner.load_model_and_tokenizer(config)
