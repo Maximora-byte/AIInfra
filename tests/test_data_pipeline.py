@@ -1069,7 +1069,7 @@ def test_real_hf_dataset_schemas_and_loader_configs(
             "name": None,
             "split": "tool",
             "revision": "08e109b4a59eaeebf80e4675cd125d42e7ac99a4",
-            "streaming": False,
+            "streaming": True,
         },
         {
             "repo_id": "Agent-Ark/Toucan-1.5M",
@@ -1090,8 +1090,120 @@ def test_real_hf_dataset_schemas_and_loader_configs(
             "name": None,
             "split": "train",
             "revision": "9706c39afcb1649e2212498edba59e901e1535f9",
-            "streaming": False,
+            "streaming": True,
         },
+    ]
+
+
+def test_toucan_python_literal_tool_call_and_blank_key_sanitization_validates_cleanly(
+    tmp_path: Path,
+) -> None:
+    from aiinfra.data_pipeline.loaders import _normalize_tool_calls
+    from aiinfra.templates.qwen38 import OfflineQwen38Processor
+    from aiinfra.templates.validator import validate_sample_template
+
+    fixture_dir = tmp_path / "toucan_literal"
+    fixture_dir.mkdir(parents=True, exist_ok=True)
+    toucan_src = DataSourceSpec(
+        name="toucan_1_5m",
+        repo_id="Agent-Ark/Toucan-1.5M",
+        revision="0df3cf37f2abefb380370cfb02eabea2a35ae782",
+        revision_verified=True,
+        config_name="SFT",
+        split="train",
+        domain="agent_tool",
+        group_key="uuid",
+        field_mapping={"messages": "messages", "tools": "tools"},
+    )
+    rows = [
+        {
+            "uuid": "toucan-pylit-1",
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "lyrical-mcp-find_rhymes",
+                        "description": "Find rhymes.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "input_word": {"type": "string"},
+                                "year": {"type": "string"},
+                            },
+                        },
+                    },
+                }
+            ],
+            "messages": [
+                {"role": "user", "content": "Find rhymes for smile from 2024."},
+                {
+                    "role": "tool_call",
+                    "content": (
+                        "{'name': 'lyrical-mcp-find_rhymes', "
+                        "'arguments': '{\"input_word\": \"smile\", \"year\": \"2024\", \"\": \"\"}'}"
+                    ),
+                },
+                {"role": "tool_response", "content": '{"rhymes": ["mile", "style"]}'},
+                {"role": "assistant", "content": "Rhymes include mile and style."},
+            ],
+        },
+        {
+            "uuid": "toucan-pylit-2",
+            "tools": [],
+            "messages": [
+                {"role": "user", "content": "List models and lookup details."},
+                {
+                    "role": "tool_call",
+                    "content": (
+                        "[{'name': 'mcpollinations-listTextModels', "
+                        "'arguments': '{\"\": \"\", \"   \": \"ignored\"}'}, "
+                        "{'name': 'lookup', 'arguments': \"{'q': 'solar', '': ''}\"}]"
+                    ),
+                },
+                {"role": "tool_response", "content": "['openai']"},
+                {"role": "tool_response", "content": "{'ok': True}"},
+                {"role": "assistant", "content": "Listed models and looked up solar."},
+            ],
+        },
+    ]
+    (fixture_dir / "toucan_1_5m.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n",
+        encoding="utf-8",
+    )
+
+    samples = load_source_samples(toucan_src, fixture_dir=fixture_dir)
+    assert len(samples) == 2
+
+    processor = OfflineQwen38Processor()
+    first = samples[0]
+    assert first.messages[1].role == "assistant"
+    assert first.messages[1].tool_calls == [
+        ToolCall(
+            id="call_1_0",
+            name="lyrical-mcp-find_rhymes",
+            arguments={"input_word": "smile", "year": "2024"},
+        )
+    ]
+    res_first = validate_sample_template(first, processor, max_seq_length=4096)
+    assert res_first.valid is True, res_first.errors
+    assert res_first.parsed_tool_calls_count == 1
+
+    second = samples[1]
+    assert second.messages[1].tool_calls == [
+        ToolCall(id="call_1_0", name="mcpollinations-listTextModels", arguments={}),
+        ToolCall(id="call_1_1", name="lookup", arguments={"q": "solar"}),
+    ]
+    res_second = validate_sample_template(second, processor, max_seq_length=4096)
+    assert res_second.valid is True, res_second.errors
+    assert res_second.parsed_tool_calls_count == 2
+
+    # Direct _normalize_tool_calls also parses Python literal dicts/lists and strips blank keys
+    direct_calls = _normalize_tool_calls(
+        "{'name': 'ping_host', 'arguments': \"{'host': 'localhost', '': '', '  ': 1}\"}",
+        msg_index=0,
+    )
+    assert direct_calls == [
+        ToolCall(id="call_0_0", name="ping_host", arguments={"host": "localhost"})
     ]
 
 

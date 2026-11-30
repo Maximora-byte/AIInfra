@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from pydantic import BaseModel
@@ -250,6 +251,33 @@ def _check_loss_masks(
     return errors
 
 
+def _tool_arg_value_equivalent(expected: Any, parsed: Any) -> bool:
+    """Compare expected vs XML-parsed argument values, accepting Qwen3.8 scalar string coercion."""
+    if isinstance(expected, bool) or isinstance(parsed, bool):
+        if isinstance(expected, bool) and isinstance(parsed, bool):
+            return parsed is expected
+        if isinstance(expected, str) and isinstance(parsed, bool):
+            return expected.strip() == json.dumps(parsed)
+        return False
+
+    if parsed == expected:
+        return True
+
+    if isinstance(expected, str) and isinstance(parsed, (int, float)):
+        return expected.strip() == json.dumps(parsed)
+
+    return False
+
+
+def _tool_args_equivalent(expected: dict[str, Any], parsed: dict[str, Any]) -> bool:
+    """Compare expected vs XML-parsed tool argument dictionaries key-by-key."""
+    if expected.keys() != parsed.keys():
+        return False
+    return all(
+        _tool_arg_value_equivalent(expected[key], parsed[key]) for key in expected
+    )
+
+
 def _check_xml_roundtrip(
     sample: CanonicalSample,
     rendered_text: str,
@@ -280,7 +308,9 @@ def _check_xml_roundtrip(
             )
         else:
             for idx, (expected, parsed) in enumerate(zip(expected_calls, parsed_calls)):
-                if parsed.name != expected.name or parsed.arguments != expected.arguments:
+                if parsed.name != expected.name or not _tool_args_equivalent(
+                    expected.arguments, parsed.arguments
+                ):
                     errors.append(
                         f"Tool call {idx} round-trip mismatch: expected "
                         f"({expected.name!r}, {expected.arguments!r}), got "

@@ -22,7 +22,12 @@ from aiinfra.templates.qwen38 import (
     render_qwen38_text,
     tokenize_sample_with_labels,
 )
-from aiinfra.templates.validator import TemplateValidationResult, validate_sample_template
+from aiinfra.templates.validator import (
+    TemplateValidationResult,
+    _check_xml_roundtrip,
+    _tool_arg_value_equivalent,
+    validate_sample_template,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 GOLDEN_FIXTURE_PATH = REPO_ROOT / "tests" / "fixtures" / "qwen38_template_golden.json"
@@ -726,3 +731,70 @@ def test_pretokenized_collator_preserves_labels_and_never_retruncates() -> None:
     )
     with pytest.raises(ValueError, match="length"):
         collator([bad_mismatched])
+
+
+def test_tool_arg_value_equivalent_and_xml_scalar_string_roundtrip() -> None:
+    # Accepts Qwen3.8 unquoted scalar string coercion
+    assert _tool_arg_value_equivalent("2024", 2024) is True
+    assert _tool_arg_value_equivalent("true", True) is True
+    assert _tool_arg_value_equivalent("false", False) is True
+    assert _tool_arg_value_equivalent("0.75", 0.75) is True
+    assert _tool_arg_value_equivalent(2024, 2024) is True
+    assert _tool_arg_value_equivalent(True, True) is True
+    assert _tool_arg_value_equivalent("smile", "smile") is True
+    assert _tool_arg_value_equivalent([1, 2], [1, 2]) is True
+    assert _tool_arg_value_equivalent({"a": "2024"}, {"a": "2024"}) is True
+
+    # Rejects real mismatches, bool/int confusion, and string-vs-container mismatches
+    assert _tool_arg_value_equivalent("2024", 2025) is False
+    assert _tool_arg_value_equivalent("foo", "bar") is False
+    assert _tool_arg_value_equivalent("true", False) is False
+    assert _tool_arg_value_equivalent("1", True) is False
+    assert _tool_arg_value_equivalent(True, 1) is False
+    assert _tool_arg_value_equivalent(1, True) is False
+    assert _tool_arg_value_equivalent("[1, 2]", [1, 2]) is False
+    assert _tool_arg_value_equivalent('{"a": 1}', {"a": 1}) is False
+    assert _tool_arg_value_equivalent({"a": 1}, {"a": 2}) is False
+
+    # End-to-end sample validation succeeds when XML decodes stringified scalars
+    processor = OfflineQwen38Processor()
+    sample = _make_sample(
+        sample_id="xml-scalar-coercion",
+        enable_thinking=False,
+        messages=[
+            ChatMessage(role="user", content="Fetch 2024 F1 calendar."),
+            ChatMessage(
+                role="assistant",
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="c_f1",
+                        name="fetch_f1_calendar",
+                        arguments={
+                            "year": "2024",
+                            "phone_number": "9851123456",
+                            "include_sprint": "true",
+                            "ratio": "0.5",
+                        },
+                    )
+                ],
+            ),
+            ChatMessage(
+                role="tool",
+                tool_call_id="c_f1",
+                name="fetch_f1_calendar",
+                content='{"races": 24}',
+            ),
+            ChatMessage(role="assistant", content="There are 24 races in 2024."),
+        ],
+    )
+    result = validate_sample_template(sample, processor, max_seq_length=2048)
+    assert result.valid is True, result.errors
+    assert result.parsed_tool_calls_count == 1
+
+    # Mutating the rendered XML parameter value (2024 -> 2025) must still fail round-trip check
+    rendered, spans = render_qwen38_text(sample)
+    corrupted_rendered = rendered.replace("<parameter=year>\n2024\n</parameter>", "<parameter=year>\n2025\n</parameter>", 1)
+    roundtrip_errors, parsed_count = _check_xml_roundtrip(sample, corrupted_rendered, spans)
+    assert parsed_count == 1
+    assert any("round-trip mismatch" in err for err in roundtrip_errors)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import inspect
 import json
 import re
@@ -237,22 +238,106 @@ def _extract_raw_thinking(raw_msg: dict[str, Any]) -> Any:
     return None
 
 
+_MAX_STRUCTURED_UNWRAP_DEPTH = 5
+
+
+def _try_parse_json_or_literal(raw_text: str) -> tuple[bool, Any]:
+    """Parse JSON first, falling back to Python literal syntax via `ast.literal_eval`."""
+    try:
+        return True, json.loads(raw_text)
+    except json.JSONDecodeError:
+        try:
+            return True, ast.literal_eval(raw_text)
+        except (ValueError, SyntaxError, MemoryError, RecursionError):
+            return False, None
+
+
+def _strip_tool_call_wrapper(text: str) -> str:
+    """Strip a single outer `<tool_call>...</tool_call>` wrapper if present."""
+    if (
+        text.startswith("<tool_call>")
+        and text.endswith("</tool_call>")
+        and text.count("<tool_call>") == 1
+    ):
+        return text[len("<tool_call>") : -len("</tool_call>")].strip()
+    return text
+
+
+def _unwrap_structured_payload(
+    raw_value: Any, *, strip_tool_call_tags: bool = False
+) -> tuple[bool, Any]:
+    """Parse JSON or Python-literal strings, unwrapping nested string encodings."""
+    if not isinstance(raw_value, str):
+        return True, raw_value
+
+    current: Any = raw_value
+    parsed_any = False
+    for _ in range(_MAX_STRUCTURED_UNWRAP_DEPTH):
+        if not isinstance(current, str):
+            break
+        text = current.strip()
+        if strip_tool_call_tags:
+            text = _strip_tool_call_wrapper(text)
+        if not text:
+            return (True, {}) if not parsed_any else (True, current)
+        ok, parsed = _try_parse_json_or_literal(text)
+        if not ok:
+            return (False, raw_value) if not parsed_any else (True, current)
+        parsed_any = True
+        current = parsed
+    return True, current
+
+
+def _parse_tool_call_lines(text: str) -> list[dict[str, Any]]:
+    """Parse newline-delimited JSON or Python-literal tool-call dicts/lists."""
+    line_items: list[dict[str, Any]] = []
+    for line in _strip_tool_call_wrapper(text.strip()).splitlines():
+        line_str = line.strip()
+        if not line_str:
+            continue
+        line_ok, parsed_line = _unwrap_structured_payload(
+            line_str, strip_tool_call_tags=True
+        )
+        if not line_ok:
+            return []
+        if isinstance(parsed_line, dict):
+            line_items.append(parsed_line)
+        elif isinstance(parsed_line, list) and all(
+            isinstance(entry, dict) for entry in parsed_line
+        ):
+            line_items.extend(parsed_line)
+        else:
+            return []
+    return line_items
+
+
+def _sanitize_tool_arguments(raw_dict: dict[Any, Any]) -> dict[str, Any]:
+    """Drop blank argument keys (`k.strip() == ''`) and normalize key whitespace."""
+    sanitized: dict[str, Any] = {}
+    for key, value in raw_dict.items():
+        if key is None:
+            continue
+        key_str = key.strip() if isinstance(key, str) else str(key).strip()
+        if not key_str:
+            continue
+        sanitized[key_str] = value
+    return sanitized
+
+
 def _parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
-    """Parse tool call arguments from dict or JSON string into a dictionary."""
+    """Parse tool call arguments from dict or JSON/Python-literal string into a clean dict."""
     if raw_args is None:
         return {}
     if isinstance(raw_args, dict):
-        return raw_args
+        return _sanitize_tool_arguments(raw_args)
     if isinstance(raw_args, str):
-        text = raw_args.strip()
-        if not text:
+        if not raw_args.strip():
             return {}
-        try:
-            parsed = json.loads(text)
-        except json.JSONDecodeError:
+        ok, parsed = _unwrap_structured_payload(raw_args)
+        if not ok:
             return {"raw": raw_args}
         if isinstance(parsed, dict):
-            return parsed
+            return _sanitize_tool_arguments(parsed)
         return {"value": parsed}
     return {"value": raw_args}
 
@@ -264,19 +349,30 @@ def _normalize_tool_calls(
     if not raw_calls:
         return []
     if isinstance(raw_calls, str):
-        try:
-            raw_calls = json.loads(raw_calls)
-        except json.JSONDecodeError:
+        ok, parsed_calls = _unwrap_structured_payload(raw_calls, strip_tool_call_tags=True)
+        if not ok:
             return []
+        raw_calls = parsed_calls
+    if isinstance(raw_calls, dict):
+        raw_calls = [raw_calls]
     if not isinstance(raw_calls, list):
         return []
 
     fallback_id_list = _extract_id_list(fallback_ids)
     normalized: list[ToolCall] = []
     for tc_idx, raw_tc in enumerate(raw_calls):
+        if isinstance(raw_tc, str):
+            ok, parsed_tc = _unwrap_structured_payload(raw_tc, strip_tool_call_tags=True)
+            if not ok:
+                continue
+            raw_tc = parsed_tc
         if not isinstance(raw_tc, dict):
             continue
         fn_block = raw_tc.get("function")
+        if isinstance(fn_block, str):
+            ok, parsed_fn = _unwrap_structured_payload(fn_block)
+            if ok and isinstance(parsed_fn, dict):
+                fn_block = parsed_fn
         if isinstance(fn_block, dict):
             name = str(fn_block.get("name", "")).strip()
             arguments = _parse_tool_arguments(fn_block.get("arguments"))
@@ -294,7 +390,13 @@ def _normalize_tool_calls(
         call_id = str(raw_id).strip() if raw_id is not None else ""
         if not call_id:
             call_id = f"call_{msg_index}_{tc_idx}"
-        normalized.append(ToolCall(id=call_id, name=name, arguments=arguments))
+        normalized.append(
+            ToolCall(
+                id=call_id,
+                name=name,
+                arguments=_sanitize_tool_arguments(arguments),
+            )
+        )
     return normalized
 
 
@@ -400,9 +502,9 @@ def _parse_tool_call_turn(
         if calls:
             return calls, thinking
 
-    if isinstance(raw_msg.get("function_call"), dict):
+    if isinstance(raw_msg.get("function_call"), (dict, str)):
         calls = _normalize_tool_calls(
-            [raw_msg["function_call"]], msg_index, fallback_ids=fallback_ids
+            raw_msg["function_call"], msg_index, fallback_ids=fallback_ids
         )
         if calls:
             return calls, thinking
@@ -421,28 +523,16 @@ def _parse_tool_call_turn(
     elif isinstance(raw_content, list):
         payload = _coerce_message_content(raw_content)
 
-    if isinstance(payload, str):
-        text = payload.strip()
-        if text.startswith("<tool_call>") and text.endswith("</tool_call>"):
-            text = text[len("<tool_call>") : -len("</tool_call>")].strip()
-        if text:
-            try:
-                payload = json.loads(text)
-            except json.JSONDecodeError:
-                line_items: list[dict[str, Any]] = []
-                for line in text.splitlines():
-                    line_str = line.strip()
-                    if not line_str:
-                        continue
-                    try:
-                        parsed_line = json.loads(line_str)
-                    except json.JSONDecodeError:
-                        line_items = []
-                        break
-                    if isinstance(parsed_line, dict):
-                        line_items.append(parsed_line)
-                if line_items:
-                    payload = line_items
+    if isinstance(payload, str) and payload.strip():
+        ok, parsed_payload = _unwrap_structured_payload(
+            payload, strip_tool_call_tags=True
+        )
+        if ok:
+            payload = parsed_payload
+        else:
+            line_items = _parse_tool_call_lines(payload)
+            if line_items:
+                payload = line_items
 
     calls: list[ToolCall] = []
     if isinstance(payload, list):

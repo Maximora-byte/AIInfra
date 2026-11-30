@@ -18,7 +18,7 @@ sources:
     field_mapping:
       messages: "messages"
     weight: 1.0
-    max_samples: null
+    max_samples: 20000
 
   - name: "swe_smith_trajectories"
     repo_id: "SWE-bench/SWE-smith-trajectories"
@@ -32,7 +32,7 @@ sources:
     field_mapping:
       messages: "messages"
     weight: 1.0
-    max_samples: null
+    max_samples: 10000
 
   - name: "toucan_1_5m"
     repo_id: "Agent-Ark/Toucan-1.5M"
@@ -47,7 +47,8 @@ sources:
       messages: "messages"
       tools: "tools"
     weight: 1.0
-    max_samples: null
+    # Toucan SFT (119,287 rows) has 0% thinking; capped to preserve min_thinking_ratio >= 0.70.
+    max_samples: 8000
 
   - name: "openthoughts_114k"
     repo_id: "open-thoughts/OpenThoughts-114k"
@@ -61,4 +62,4 @@ sources:
     field_mapping:
       messages: "conversations"
     weight: 0.5
-    max_samples: 20000
+    max_samples: 25000

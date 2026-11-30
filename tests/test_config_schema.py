@@ -281,6 +281,12 @@ def test_all_shipped_yaml_configs_load_cleanly() -> None:
         ("toucan_1_5m", "SFT", "train", "uuid", {"messages": "messages", "tools": "tools"}),
         ("openthoughts_114k", "default", "train", "problem_id", {"messages": "conversations"}),
     ]
+    assert [(s.name, s.max_samples) for s in sft_v1_mix.sources] == [
+        ("primus_reasoning", 20000),
+        ("swe_smith_trajectories", 10000),
+        ("toucan_1_5m", 8000),
+        ("openthoughts_114k", 25000),
+    ]
 
     sft_short_data = load_yaml_model(
         CONFIGS_DIR / "data" / "sft_short_compare.yaml", DataMixConfig
@@ -300,6 +306,12 @@ def test_all_shipped_yaml_configs_load_cleanly() -> None:
         ("swe_smith_trajectories", None, "tool", "instance_id", {"messages": "messages"}),
         ("toucan_1_5m", "SFT", "train", "uuid", {"messages": "messages", "tools": "tools"}),
         ("openthoughts_114k", "default", "train", "problem_id", {"messages": "conversations"}),
+    ]
+    assert [(s.name, s.max_samples) for s in sft_short_data.sources] == [
+        ("primus_reasoning", 500),
+        ("swe_smith_trajectories", 300),
+        ("toucan_1_5m", 300),
+        ("openthoughts_114k", 500),
     ]
 
     smoke_local = load_yaml_model(
