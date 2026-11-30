@@ -1,7 +1,7 @@
 stage: "sft"
 enabled: true
 run_name: "sft_short_compare"
-max_seq_length: 4096
+max_seq_length: 8192
 per_device_train_batch_size: 1
 gradient_accumulation_steps: 8
 learning_rate: 2.0e-5
