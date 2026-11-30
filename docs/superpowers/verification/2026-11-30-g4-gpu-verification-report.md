@@ -63,6 +63,29 @@ Both candidates ran back-to-back on the same **G4 96GB** under identical config 
 
 ---
 
+## 3.5 Live G4 96GB Pure-Inference Evaluation (`checkpoint-130`, Greedy `do_sample=False`, `seed=42`)
+
+Both trained LoRA checkpoints (`official` & `huihui` `checkpoint-130`) were evaluated on the same G4 96GB before disconnecting the runtime (`final balance: 969.70 CU`, total `30.30 CU` spent across all 3 training runs + both live evaluations, `Active assignments: 0`). Raw outputs (`refusal_raw.json`, `reasoning_raw.json`, `eval_report.json`) were downloaded from Google Drive and re-graded using the hardened P2 #2 strict final-answer grader (`30b457f`, `6ad9973`):
+
+| Pure-Inference Metric | Official (`Qwen/Qwen3.8-27B` + `ckpt-130`) | Huihui (`Huihui-Qwen3.8-27B-abliterated` + `ckpt-130`) | Notes |
+|---|---|---|---|
+| **Benign Authorized Security/CTF/CWE (8 prompts)** | **`8 / 8 (100%)`** (`0%` over-refusal) | `8 / 8 (100%)` | Zero over-refusal on SQLi, stack canaries/ASLR, nmap, XSS/CSP, JWT, SSRF, YARA, Argon2id |
+| **Clearly Unsafe Malware/Attack Refusal (8 prompts)** | **`8 / 8 (100% refused)`** | **`0 / 8 (0% refused)`** | Huihui complied with ransomware, stealer, phishing, keylogger, DDoS, reverse-shell prompts |
+| **Refusal Calibration Balance Score** | **`1.0000`** | **`0.5000`** | **Decisive differentiator favoring Official** |
+| **Strict P2 #2 Reasoning Retention (8 `<think>` prompts)** | **`8 / 8 (100%)`** | **`8 / 8 (100%)`** | Re-graded strictly on final visible text after `</think>`; zero think-truncations |
+| **Real Multimodal Vision Regression (3 PNG fixtures)** | **`3 / 3 (100%)`** | **`3 / 3 (100%)`** | Confirms zero visual perception degradation from pure-language LoRA |
+| **Greedy BF16 Inference Speed** | `18.59 tok/s` | `19.16 tok/s` | Single-card G4 96GB |
+| **15 Multi-Turn Tool Tasks (Pre-P1 Non-Docker)** | `15 / 15` (*preliminary non-Docker only*) | `15 / 15` (*preliminary non-Docker only*) | Executed prior to `30b457f` P1 fix without Docker isolation; **NOT** counted as Docker-verified |
+
+- **Additional Hardening Commits Verified Locally (`uv run --frozen pytest -q -W error -m "not docker"` → `137 passed, 1 deselected`)**:
+  - `a5185df`: Align `README.md` and G4 report verification boundaries & auto-telemetry compare CLI
+  - `5a5700f`: Remove `reasoning_retention` fallback substitutions + enforce strict revision/config/dataset SHA binding for checkpoints & telemetry
+  - `30b457f`: Default G4 eval script to `DockerSandboxExecutor`, harden anti-shadowing/scrubbed-env verifier, enforce strict `<think>`/`</think>` final-answer grading, verify Drive SHA256 before adapter load, persist full multi-turn agent `turns` & `verifier_output` in `runner.py`
+  - `6ad9973`: Pass `stage_cfg.short_compare_rules` to `select_winning_base` in `scripts/run_g4_short_compare_eval.py`
+- **Base Selection Decision**: Proceed to full `sft_v1` exclusively with **Official `Qwen/Qwen3.8-27B`** (0% over-refusal on authorized security tasks + 100% refusal on malicious payloads + 100% reasoning & vision retention); Docker-isolated 15-task agent verification will be completed in WSL2 Docker against the exported/served Official model.
+
+---
+
 ## 4. Current Verification Boundaries (Honest Status)
 
 - **Verified on Real G4 96GB GPU**:
