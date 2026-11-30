@@ -275,6 +275,12 @@ def test_all_shipped_yaml_configs_load_cleanly() -> None:
         "open-thoughts/OpenThoughts-114k",
     ]
     assert all(s.revision_verified is True and len(s.revision) == 40 for s in sft_v1_mix.sources)
+    assert [(s.name, s.config_name, s.split, s.group_key, s.field_mapping) for s in sft_v1_mix.sources] == [
+        ("primus_reasoning", None, "train", "prompt_id", {"messages": "messages"}),
+        ("swe_smith_trajectories", None, "tool", "instance_id", {"messages": "messages"}),
+        ("toucan_1_5m", "SFT", "train", "uuid", {"messages": "messages", "tools": "tools"}),
+        ("openthoughts_114k", "default", "train", "problem_id", {"messages": "conversations"}),
+    ]
 
     sft_short_data = load_yaml_model(
         CONFIGS_DIR / "data" / "sft_short_compare.yaml", DataMixConfig
@@ -289,6 +295,12 @@ def test_all_shipped_yaml_configs_load_cleanly() -> None:
         "open-thoughts/OpenThoughts-114k",
     ]
     assert all(s.revision_verified is True and len(s.revision) == 40 for s in sft_short_data.sources)
+    assert [(s.name, s.config_name, s.split, s.group_key, s.field_mapping) for s in sft_short_data.sources] == [
+        ("primus_reasoning", None, "train", "prompt_id", {"messages": "messages"}),
+        ("swe_smith_trajectories", None, "tool", "instance_id", {"messages": "messages"}),
+        ("toucan_1_5m", "SFT", "train", "uuid", {"messages": "messages", "tools": "tools"}),
+        ("openthoughts_114k", "default", "train", "problem_id", {"messages": "conversations"}),
+    ]
 
     smoke_local = load_yaml_model(
         CONFIGS_DIR / "data" / "smoke_local.yaml", DataMixConfig
@@ -437,6 +449,24 @@ def test_schema_boundary_validations() -> None:
 
     with pytest.raises(ValidationError):
         ColabTrainPinsConfig(python_version="3.12", packages={"unsloth": "  "})
+
+    with pytest.raises(ValidationError):
+        DataSourceSpec(
+            name="bad-split",
+            repo_id="org/dataset",
+            revision="f8da4af",
+            domain="coding",
+            split="  ",
+        )
+
+    with pytest.raises(ValidationError):
+        DataSourceSpec(
+            name="bad-config-name",
+            repo_id="org/dataset",
+            revision="f8da4af",
+            domain="coding",
+            config_name="",
+        )
 
 
 @pytest.mark.parametrize("bad_float", [float("inf"), float("-inf"), float("nan")])

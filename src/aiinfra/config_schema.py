@@ -139,6 +139,8 @@ class DataSourceSpec(_StrictModel):
     repo_id: str
     revision: str
     revision_verified: bool = False
+    config_name: str | None = None
+    split: str = "train"
     domain: Literal["security_code", "coding", "agent_tool", "reasoning_anchor"]
     usage: Literal["train", "val", "formal_eval"] = "train"
     group_key: str = "group_id"
@@ -146,10 +148,17 @@ class DataSourceSpec(_StrictModel):
     weight: float = Field(default=1.0, gt=0.0)
     max_samples: int | None = Field(default=None, gt=0)
 
-    @field_validator("name", "repo_id", "group_key")
+    @field_validator("name", "repo_id", "split", "group_key")
     @classmethod
     def _non_empty_strings(cls, value: str, info) -> str:
         return _require_non_empty(value, info.field_name)
+
+    @field_validator("config_name")
+    @classmethod
+    def _non_empty_optional_config_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _require_non_empty(value, "config_name")
 
     @field_validator("revision")
     @classmethod

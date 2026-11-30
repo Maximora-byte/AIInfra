@@ -791,3 +791,307 @@ def test_load_source_samples_blocks_unverified_or_placeholder_revisions_before_h
     assert len(local_samples) == 2
     assert calls == 0
 
+
+def test_real_hf_dataset_schemas_and_loader_configs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    from aiinfra.templates.qwen38 import OfflineQwen38Processor
+    from aiinfra.templates.validator import validate_sample_template
+
+    processor = OfflineQwen38Processor()
+    sft_mix = load_yaml_model(REPO_ROOT / "configs" / "data" / "sft_v1_mix.yaml", DataMixConfig)
+    sft_short = load_yaml_model(
+        REPO_ROOT / "configs" / "data" / "sft_short_compare.yaml", DataMixConfig
+    )
+    mix_by_name = {src.name: src for src in sft_mix.sources}
+    short_by_name = {src.name: src for src in sft_short.sources}
+
+    recorded_calls: list[dict[str, object]] = []
+    dataset_rows_by_key: dict[tuple[str, str | None, str], list[dict[str, object]]] = {
+        ("SWE-bench/SWE-smith-trajectories", None, "tool"): [
+            {
+                "instance_id": "psf__requests-1234",
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": [{"type": "text", "text": "You are a repo agent."}],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Inspect auth redirect bug."},
+                            {"type": "text", "text": "Return minimal patch."},
+                        ],
+                    },
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Reading sessions.py."}],
+                        "thought": "Check rebuild_auth before editing.",
+                        "tool_calls": [
+                            {
+                                "id": "call_swe_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": json.dumps({"path": "sessions.py"}),
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "content": [{"type": "text", "text": "def rebuild_auth(): pass"}],
+                        "tool_call_ids": ["call_swe_1"],
+                    },
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Patch verified."}],
+                        "thought": "Everything looks consistent.",
+                    },
+                ],
+            }
+        ],
+        ("Agent-Ark/Toucan-1.5M", "SFT", "train"): [
+            {
+                "uuid": "toucan-uuid-1",
+                "tools": json.dumps(
+                    [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "lookup_cve",
+                                "description": "Look up CVE details.",
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {"cve_id": {"type": "string"}},
+                                    "required": ["cve_id"],
+                                },
+                            },
+                        }
+                    ]
+                ),
+                "messages": [
+                    {"role": "system", "content": "You have security tools."},
+                    {"role": "user", "content": "Fetch summary for CVE-2024-1234."},
+                    {
+                        "role": "assistant",
+                        "content": "<think>Call lookup_cve for CVE-2024-1234.</think>",
+                    },
+                    {
+                        "role": "tool_call",
+                        "content": json.dumps(
+                            {
+                                "name": "lookup_cve",
+                                "arguments": {"cve_id": "CVE-2024-1234"},
+                            }
+                        ),
+                    },
+                    {
+                        "role": "tool_response",
+                        "content": json.dumps({"severity": "HIGH"}),
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "<think>Summarize severity.</think>\nCVE-2024-1234 is HIGH severity.",
+                    },
+                ],
+            },
+            {
+                "uuid": "toucan-uuid-2",
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "ping_host",
+                            "description": "Check host status.",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"host": {"type": "string"}},
+                                "required": ["host"],
+                            },
+                        },
+                    }
+                ],
+                "messages": [
+                    {"role": "user", "content": "Check localhost."},
+                    {
+                        "role": "tool_call",
+                        "content": {"name": "ping_host", "arguments": {"host": "localhost"}},
+                    },
+                    {"role": "tool", "content": "ok"},
+                    {"role": "assistant", "content": "Host localhost is ok."},
+                ],
+            },
+        ],
+        ("open-thoughts/OpenThoughts-114k", "default", "train"): [
+            {
+                "problem_id": "ot-prob-7",
+                "system": "Solve step by step.",
+                "conversations": [
+                    {"from": "human", "value": "What is 17 * 19?"},
+                    {
+                        "from": "gpt",
+                        "value": (
+                            "<|begin_of_thought|>\n"
+                            "17 * (20 - 1) = 340 - 17 = 323.\n"
+                            "<|end_of_thought|>\n\n"
+                            "<|begin_of_solution|>\n"
+                            "323\n"
+                            "<|end_of_solution|>"
+                        ),
+                    },
+                ],
+            }
+        ],
+        ("trendmicro-ailab/Primus-Reasoning", None, "train"): [
+            {
+                "prompt": "Why should SQL queries be parameterized?",
+                "prompt_id": "primus-pid-99",
+                "messages": [
+                    {"role": "user", "content": "Why should SQL queries be parameterized?"},
+                    {
+                        "role": "assistant",
+                        "content": (
+                            "<|reserved_special_token_0|>\n"
+                            "Untrusted input concatenated into SQL alters query structure.\n"
+                            "<|reserved_special_token_1|>\n"
+                            "Parameterization separates code from data and prevents SQL injection."
+                        ),
+                    },
+                ],
+            }
+        ],
+    }
+
+    def fake_load_dataset(
+        repo_id: str,
+        *,
+        name: str | None = None,
+        split: str = "train",
+        revision: str,
+        streaming: bool = False,
+    ):
+        recorded_calls.append(
+            {
+                "repo_id": repo_id,
+                "name": name,
+                "split": split,
+                "revision": revision,
+                "streaming": streaming,
+            }
+        )
+        return dataset_rows_by_key[(repo_id, name, split)]
+
+    fake_datasets_mod = types.ModuleType("datasets")
+    fake_datasets_mod.load_dataset = fake_load_dataset  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "datasets", fake_datasets_mod)
+
+    # 1. SWE-bench/SWE-smith-trajectories (split="tool", content blocks, thought, tool_call_ids)
+    swe_samples = load_source_samples(mix_by_name["swe_smith_trajectories"])
+    assert len(swe_samples) == 1
+    swe = swe_samples[0]
+    assert swe.group_id == "psf__requests-1234"
+    assert swe.enable_thinking is True
+    assert swe.messages[0].content == "You are a repo agent."
+    assert swe.messages[1].content == "Inspect auth redirect bug.\nReturn minimal patch."
+    assert swe.messages[2].thinking == "Check rebuild_auth before editing."
+    assert swe.messages[2].content == "Reading sessions.py."
+    assert swe.messages[2].tool_calls == [
+        ToolCall(id="call_swe_1", name="read_file", arguments={"path": "sessions.py"})
+    ]
+    assert swe.messages[3].role == "tool"
+    assert swe.messages[3].tool_call_id == "call_swe_1"
+    assert swe.messages[3].content == "def rebuild_auth(): pass"
+    assert swe.messages[4].thinking == "Everything looks consistent."
+    assert swe.messages[4].content == "Patch verified."
+    swe_val = validate_sample_template(swe, processor, 4096)
+    assert swe_val.valid is True, swe_val.errors
+
+    # 2. Agent-Ark/Toucan-1.5M (config_name="SFT", role="tool_call", max_samples streaming)
+    toucan_samples = load_source_samples(short_by_name["toucan_1_5m"])
+    assert len(toucan_samples) == 2
+    tc_merged, tc_new = toucan_samples
+    assert tc_merged.group_id == "toucan-uuid-1"
+    assert tc_merged.enable_thinking is True
+    assert tc_merged.messages[2].role == "assistant"
+    assert tc_merged.messages[2].thinking == "Call lookup_cve for CVE-2024-1234."
+    assert tc_merged.messages[2].tool_calls == [
+        ToolCall(
+            id="call_3_0",
+            name="lookup_cve",
+            arguments={"cve_id": "CVE-2024-1234"},
+        )
+    ]
+    assert tc_merged.messages[3].role == "tool"
+    assert tc_merged.messages[4].thinking == "Summarize severity."
+    assert tc_merged.messages[4].content == "CVE-2024-1234 is HIGH severity."
+    tc_merged_val = validate_sample_template(tc_merged, processor, 4096)
+    assert tc_merged_val.valid is True, tc_merged_val.errors
+
+    assert tc_new.group_id == "toucan-uuid-2"
+    assert tc_new.enable_thinking is False
+    assert tc_new.messages[1].role == "assistant"
+    assert tc_new.messages[1].tool_calls == [
+        ToolCall(id="call_1_0", name="ping_host", arguments={"host": "localhost"})
+    ]
+    tc_new_val = validate_sample_template(tc_new, processor, 4096)
+    assert tc_new_val.valid is True, tc_new_val.errors
+
+    # 3. open-thoughts/OpenThoughts-114k (config_name="default", begin/end_of_thought & solution tags)
+    ot_samples = load_source_samples(short_by_name["openthoughts_114k"])
+    assert len(ot_samples) == 1
+    ot = ot_samples[0]
+    assert ot.group_id == "ot-prob-7"
+    assert ot.enable_thinking is True
+    assert ot.messages[0].role == "system"
+    assert ot.messages[2].thinking == "17 * (20 - 1) = 340 - 17 = 323."
+    assert ot.messages[2].content == "323"
+    ot_val = validate_sample_template(ot, processor, 4096)
+    assert ot_val.valid is True, ot_val.errors
+
+    # 4. trendmicro-ailab/Primus-Reasoning (split="train", prompt_id, reserved_special_token_0/1)
+    primus_samples = load_source_samples(mix_by_name["primus_reasoning"])
+    assert len(primus_samples) == 1
+    pr = primus_samples[0]
+    assert pr.group_id == "primus-pid-99"
+    assert pr.enable_thinking is True
+    assert pr.messages[1].thinking == "Untrusted input concatenated into SQL alters query structure."
+    assert pr.messages[1].content == "Parameterization separates code from data and prevents SQL injection."
+    pr_val = validate_sample_template(pr, processor, 4096)
+    assert pr_val.valid is True, pr_val.errors
+
+    assert recorded_calls == [
+        {
+            "repo_id": "SWE-bench/SWE-smith-trajectories",
+            "name": None,
+            "split": "tool",
+            "revision": "08e109b4a59eaeebf80e4675cd125d42e7ac99a4",
+            "streaming": False,
+        },
+        {
+            "repo_id": "Agent-Ark/Toucan-1.5M",
+            "name": "SFT",
+            "split": "train",
+            "revision": "0df3cf37f2abefb380370cfb02eabea2a35ae782",
+            "streaming": True,
+        },
+        {
+            "repo_id": "open-thoughts/OpenThoughts-114k",
+            "name": "default",
+            "split": "train",
+            "revision": "bd093c3994fd54d2390985b66988ddf282a55eb6",
+            "streaming": True,
+        },
+        {
+            "repo_id": "trendmicro-ailab/Primus-Reasoning",
+            "name": None,
+            "split": "train",
+            "revision": "9706c39afcb1649e2212498edba59e901e1535f9",
+            "streaming": False,
+        },
+    ]
+
+

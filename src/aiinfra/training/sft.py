@@ -556,6 +556,7 @@ def run_cpu_micro_sft(
         manifest_path=str(manifest_path),
         resumed_from=str(resume_from) if resume_from is not None else None,
         verification_level="cpu_micro_test",
+        execution_mode="offline_fixture",
     )
 
 

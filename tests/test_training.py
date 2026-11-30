@@ -394,6 +394,7 @@ def test_cpu_micro_training_continuous_vs_interrupted_resume_equivalence(tmp_pat
         on_checkpoint_saved=_on_save_a,
     )
     assert isinstance(res_a, SftRunResult)
+    assert res_a.execution_mode == "offline_fixture"
     assert res_a.global_step == 4
     assert res_a.resumed_from is None
     assert [step for step, _ in seen_callbacks_a] == [2, 4]

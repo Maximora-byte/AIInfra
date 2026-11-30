@@ -10,13 +10,13 @@ sources:
     # gated: "auto" (free auto-accept on HF requiring read-only token, NOT write token)
     revision: "9706c39afcb1649e2212498edba59e901e1535f9"
     revision_verified: true
+    config_name: null
+    split: "train"
     domain: "security_code"
     usage: "train"
-    group_key: "id"
+    group_key: "prompt_id"
     field_mapping:
-      prompt: "prompt"
-      response: "response"
-      thinking: "reasoning"
+      messages: "messages"
     weight: 1.0
     max_samples: 400
 
@@ -24,6 +24,8 @@ sources:
     repo_id: "SWE-bench/SWE-smith-trajectories"
     revision: "08e109b4a59eaeebf80e4675cd125d42e7ac99a4"
     revision_verified: true
+    config_name: null
+    split: "tool"
     domain: "coding"
     usage: "train"
     group_key: "instance_id"
@@ -36,9 +38,11 @@ sources:
     repo_id: "Agent-Ark/Toucan-1.5M"
     revision: "0df3cf37f2abefb380370cfb02eabea2a35ae782"
     revision_verified: true
+    config_name: "SFT"
+    split: "train"
     domain: "agent_tool"
     usage: "train"
-    group_key: "conversation_group"
+    group_key: "uuid"
     field_mapping:
       messages: "messages"
       tools: "tools"
@@ -49,6 +53,8 @@ sources:
     repo_id: "open-thoughts/OpenThoughts-114k"
     revision: "bd093c3994fd54d2390985b66988ddf282a55eb6"
     revision_verified: true
+    config_name: "default"
+    split: "train"
     domain: "reasoning_anchor"
     usage: "train"
     group_key: "problem_id"

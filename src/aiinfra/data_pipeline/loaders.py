@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from pathlib import Path
@@ -11,6 +12,21 @@ from aiinfra.config_schema import DataSourceSpec, assert_source_verified_for_liv
 from aiinfra.data_pipeline.schema import CanonicalSample, ChatMessage, ToolCall
 
 _THINK_BLOCK_RE = re.compile(r"<think>\s*(.*?)\s*</think>", re.DOTALL)
+_THOUGHT_BLOCK_RE = re.compile(
+    r"<\|begin_of_thought\|>\s*(.*?)\s*<\|end_of_thought\|>", re.DOTALL
+)
+_PRIMUS_REASONING_BLOCK_RE = re.compile(
+    r"<\|reserved_special_token_0\|>\s*(.*?)\s*<\|reserved_special_token_1\|>",
+    re.DOTALL,
+)
+_SOLUTION_WRAPPER_TAG_RE = re.compile(
+    r"<\|begin_of_solution\|>|<\|end_of_solution\|>"
+)
+_REASONING_BLOCK_PATTERNS: tuple[re.Pattern[str], ...] = (
+    _THINK_BLOCK_RE,
+    _THOUGHT_BLOCK_RE,
+    _PRIMUS_REASONING_BLOCK_RE,
+)
 
 _ROLE_ALIASES: dict[str, str] = {
     "system": "system",
@@ -29,6 +45,7 @@ _ROLE_ALIASES: dict[str, str] = {
 _FAMILY_DEFAULT_MAPPINGS: dict[str, dict[str, str]] = {
     "primus_instruct": {"prompt": "instruction", "response": "output"},
     "primus_reasoning": {
+        "messages": "messages",
         "prompt": "prompt",
         "response": "response",
         "thinking": "reasoning",
@@ -51,6 +68,8 @@ _FAMILY_DEFAULT_MAPPINGS: dict[str, dict[str, str]] = {
 
 _FALLBACK_GROUP_KEYS = (
     "group_id",
+    "prompt_id",
+    "uuid",
     "cve_or_repo_id",
     "repo",
     "conversation_group",
@@ -83,6 +102,7 @@ _FALLBACK_THINKING_KEYS = (
     "thinking",
     "reasoning_content",
     "reasoning",
+    "thought",
     "cot",
 )
 
@@ -107,25 +127,114 @@ def _detect_dataset_family(source: DataSourceSpec) -> str:
     return "generic"
 
 
+def _coerce_message_content(raw_content: Any) -> str:
+    """Normalize plain strings or OpenAI content-block lists into a text string."""
+    if raw_content is None:
+        return ""
+    if isinstance(raw_content, str):
+        return raw_content
+    if isinstance(raw_content, list):
+        if not raw_content:
+            return ""
+        has_text_block = any(
+            isinstance(block, str)
+            or (
+                isinstance(block, dict)
+                and (
+                    "text" in block
+                    or block.get("type") in {"text", "input_text", "output_text"}
+                )
+            )
+            for block in raw_content
+        )
+        if not has_text_block:
+            return json.dumps(raw_content, ensure_ascii=False)
+        parts: list[str] = []
+        for block in raw_content:
+            if isinstance(block, str):
+                if block:
+                    parts.append(block)
+            elif isinstance(block, dict):
+                text_val = block.get("text")
+                if text_val is None and block.get("type") in {"text", "input_text", "output_text"}:
+                    text_val = block.get("content")
+                if text_val is not None:
+                    text_str = str(text_val)
+                    if text_str:
+                        parts.append(text_str)
+        return "\n".join(parts)
+    if isinstance(raw_content, dict):
+        if raw_content.get("text") is not None:
+            return str(raw_content["text"])
+        return json.dumps(raw_content, ensure_ascii=False)
+    return str(raw_content)
+
+
 def _extract_thinking_and_content(
     raw_content: Any, raw_thinking: Any = None
 ) -> tuple[str, str | None]:
-    """Split explicit thinking or inline <think>...</think> blocks cleanly."""
-    content = "" if raw_content is None else str(raw_content)
+    """Split explicit thinking or inline reasoning blocks across upstream tag formats."""
+    content = _coerce_message_content(raw_content)
     thinking: str | None = None
     if raw_thinking is not None:
-        stripped_thinking = str(raw_thinking).strip()
+        stripped_thinking = _coerce_message_content(raw_thinking).strip()
         if stripped_thinking:
             thinking = stripped_thinking
 
     if thinking is None:
-        match = _THINK_BLOCK_RE.search(content)
-        if match is not None:
-            extracted = match.group(1).strip()
+        earliest_match: re.Match[str] | None = None
+        matched_pattern: re.Pattern[str] | None = None
+        for pattern in _REASONING_BLOCK_PATTERNS:
+            match = pattern.search(content)
+            if match is not None and (
+                earliest_match is None or match.start() < earliest_match.start()
+            ):
+                earliest_match = match
+                matched_pattern = pattern
+        if earliest_match is not None and matched_pattern is not None:
+            extracted = earliest_match.group(1).strip()
             thinking = extracted or None
-            content = _THINK_BLOCK_RE.sub("", content, count=1).strip()
+            content = matched_pattern.sub("", content, count=1).strip()
+
+    if "<|begin_of_solution|>" in content or "<|end_of_solution|>" in content:
+        content = _SOLUTION_WRAPPER_TAG_RE.sub("", content).strip()
 
     return content, thinking
+
+
+def _extract_id_list(raw_ids: Any) -> list[str]:
+    """Extract a list of non-empty IDs from a string, JSON array, or sequence."""
+    if not raw_ids:
+        return []
+    if isinstance(raw_ids, str):
+        stripped = raw_ids.strip()
+        if not stripped:
+            return []
+        if stripped.startswith("["):
+            try:
+                raw_ids = json.loads(stripped)
+            except json.JSONDecodeError:
+                return [stripped]
+        else:
+            return [stripped]
+    if isinstance(raw_ids, (list, tuple)):
+        ids: list[str] = []
+        for item in raw_ids:
+            if item is not None:
+                item_str = str(item).strip()
+                if item_str:
+                    ids.append(item_str)
+        return ids
+    return []
+
+
+def _extract_raw_thinking(raw_msg: dict[str, Any]) -> Any:
+    """Return the first non-empty thinking field from a raw message dict."""
+    for key in ("thinking", "reasoning_content", "reasoning", "thought"):
+        val = raw_msg.get(key)
+        if val is not None and _coerce_message_content(val).strip():
+            return val
+    return None
 
 
 def _parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
@@ -148,7 +257,9 @@ def _parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
     return {"value": raw_args}
 
 
-def _normalize_tool_calls(raw_calls: Any, msg_index: int) -> list[ToolCall]:
+def _normalize_tool_calls(
+    raw_calls: Any, msg_index: int, fallback_ids: Any = None
+) -> list[ToolCall]:
     """Normalize flat or OpenAI-nested tool call payloads into canonical ToolCalls."""
     if not raw_calls:
         return []
@@ -160,6 +271,7 @@ def _normalize_tool_calls(raw_calls: Any, msg_index: int) -> list[ToolCall]:
     if not isinstance(raw_calls, list):
         return []
 
+    fallback_id_list = _extract_id_list(fallback_ids)
     normalized: list[ToolCall] = []
     for tc_idx, raw_tc in enumerate(raw_calls):
         if not isinstance(raw_tc, dict):
@@ -173,14 +285,49 @@ def _normalize_tool_calls(raw_calls: Any, msg_index: int) -> list[ToolCall]:
             arguments = _parse_tool_arguments(raw_tc.get("arguments"))
         if not name:
             continue
-        call_id = str(raw_tc.get("id") or f"call_{msg_index}_{tc_idx}").strip()
+        raw_id = (
+            raw_tc.get("id")
+            or raw_tc.get("tool_call_id")
+            or raw_tc.get("call_id")
+            or (fallback_id_list[tc_idx] if tc_idx < len(fallback_id_list) else None)
+        )
+        call_id = str(raw_id).strip() if raw_id is not None else ""
         if not call_id:
             call_id = f"call_{msg_index}_{tc_idx}"
         normalized.append(ToolCall(id=call_id, name=name, arguments=arguments))
     return normalized
 
 
-def _normalize_message_dict(raw_msg: dict[str, Any], msg_index: int) -> ChatMessage:
+def _resolve_tool_call_id(
+    raw_msg: dict[str, Any],
+    active_tool_call_ids: list[str] | None = None,
+    matched_tool_call_ids: set[str] | None = None,
+) -> str | None:
+    """Resolve `tool_call_id` from singular fields or plural `tool_call_ids`."""
+    raw_call_id = raw_msg.get("tool_call_id") or raw_msg.get("call_id")
+    if raw_call_id is not None:
+        cleaned = str(raw_call_id).strip()
+        if cleaned:
+            return cleaned
+
+    candidate_ids = _extract_id_list(raw_msg.get("tool_call_ids"))
+    if not candidate_ids:
+        return None
+    if active_tool_call_ids:
+        matched = matched_tool_call_ids or set()
+        for cid in candidate_ids:
+            if cid in active_tool_call_ids and cid not in matched:
+                return cid
+    return candidate_ids[0]
+
+
+def _normalize_message_dict(
+    raw_msg: dict[str, Any],
+    msg_index: int,
+    *,
+    active_tool_call_ids: list[str] | None = None,
+    matched_tool_call_ids: set[str] | None = None,
+) -> ChatMessage:
     """Normalize a single ShareGPT, OpenAI, or canonical message dict."""
     raw_role = str(raw_msg.get("role") or raw_msg.get("from") or "user").strip().lower()
     role = _ROLE_ALIASES.get(raw_role)
@@ -190,35 +337,39 @@ def _normalize_message_dict(raw_msg: dict[str, Any], msg_index: int) -> ChatMess
     raw_content = (
         raw_msg["content"] if "content" in raw_msg else raw_msg.get("value", "")
     )
-    raw_thinking = (
-        raw_msg.get("thinking")
-        if raw_msg.get("thinking") is not None
-        else raw_msg.get("reasoning_content", raw_msg.get("reasoning"))
-    )
+    raw_thinking = _extract_raw_thinking(raw_msg)
 
     if role == "assistant":
         if "thinking" in raw_msg:
-            content = "" if raw_content is None else str(raw_content)
+            content = _coerce_message_content(raw_content)
             raw_explicit_thinking = raw_msg["thinking"]
-            thinking = (
-                str(raw_explicit_thinking).strip()
+            thinking_str = (
+                _coerce_message_content(raw_explicit_thinking).strip()
                 if raw_explicit_thinking is not None
-                and str(raw_explicit_thinking).strip()
-                else None
+                else ""
             )
+            thinking = thinking_str or None
         else:
             content, thinking = _extract_thinking_and_content(raw_content, raw_thinking)
-        tool_calls = _normalize_tool_calls(raw_msg.get("tool_calls"), msg_index)
+        tool_calls = _normalize_tool_calls(
+            raw_msg.get("tool_calls"),
+            msg_index,
+            fallback_ids=raw_msg.get("tool_call_ids"),
+        )
     else:
-        content = "" if raw_content is None else str(raw_content)
+        content = _coerce_message_content(raw_content)
         thinking = None
         tool_calls = []
 
-    raw_call_id = raw_msg.get("tool_call_id") or raw_msg.get("call_id")
-    tool_call_id = str(raw_call_id) if raw_call_id is not None else None
+    tool_call_id = _resolve_tool_call_id(
+        raw_msg,
+        active_tool_call_ids=active_tool_call_ids,
+        matched_tool_call_ids=matched_tool_call_ids,
+    )
 
     raw_name = raw_msg.get("name") or raw_msg.get("tool_name")
-    name = str(raw_name) if raw_name is not None else None
+    name_str = str(raw_name).strip() if raw_name is not None else ""
+    name = name_str or None
 
     return ChatMessage(
         role=role,  # type: ignore[arg-type]
@@ -228,6 +379,164 @@ def _normalize_message_dict(raw_msg: dict[str, Any], msg_index: int) -> ChatMess
         tool_call_id=tool_call_id,
         name=name,
     )
+
+
+def _parse_tool_call_turn(
+    raw_msg: dict[str, Any], msg_index: int
+) -> tuple[list[ToolCall], str | None]:
+    """Parse a Toucan SFT `role: "tool_call"` turn into canonical ToolCalls and optional thinking."""
+    raw_thinking = _extract_raw_thinking(raw_msg)
+    thinking = (
+        _coerce_message_content(raw_thinking).strip() or None
+        if raw_thinking is not None
+        else None
+    )
+    fallback_ids = raw_msg.get("tool_call_ids")
+
+    if raw_msg.get("tool_calls"):
+        calls = _normalize_tool_calls(
+            raw_msg.get("tool_calls"), msg_index, fallback_ids=fallback_ids
+        )
+        if calls:
+            return calls, thinking
+
+    if isinstance(raw_msg.get("function_call"), dict):
+        calls = _normalize_tool_calls(
+            [raw_msg["function_call"]], msg_index, fallback_ids=fallback_ids
+        )
+        if calls:
+            return calls, thinking
+
+    raw_content = (
+        raw_msg["content"] if "content" in raw_msg else raw_msg.get("value", "")
+    )
+    payload: Any = raw_content
+    if isinstance(raw_content, list) and all(
+        isinstance(item, dict) and ("name" in item or "function" in item)
+        for item in raw_content
+    ):
+        calls = _normalize_tool_calls(raw_content, msg_index, fallback_ids=fallback_ids)
+        if calls:
+            return calls, thinking
+    elif isinstance(raw_content, list):
+        payload = _coerce_message_content(raw_content)
+
+    if isinstance(payload, str):
+        text = payload.strip()
+        if text.startswith("<tool_call>") and text.endswith("</tool_call>"):
+            text = text[len("<tool_call>") : -len("</tool_call>")].strip()
+        if text:
+            try:
+                payload = json.loads(text)
+            except json.JSONDecodeError:
+                line_items: list[dict[str, Any]] = []
+                for line in text.splitlines():
+                    line_str = line.strip()
+                    if not line_str:
+                        continue
+                    try:
+                        parsed_line = json.loads(line_str)
+                    except json.JSONDecodeError:
+                        line_items = []
+                        break
+                    if isinstance(parsed_line, dict):
+                        line_items.append(parsed_line)
+                if line_items:
+                    payload = line_items
+
+    calls: list[ToolCall] = []
+    if isinstance(payload, list):
+        calls = _normalize_tool_calls(payload, msg_index, fallback_ids=fallback_ids)
+    elif isinstance(payload, dict):
+        if "tool_calls" in payload:
+            calls = _normalize_tool_calls(
+                payload["tool_calls"], msg_index, fallback_ids=fallback_ids
+            )
+        else:
+            call_dict = dict(payload)
+            if not (
+                call_dict.get("id")
+                or call_dict.get("tool_call_id")
+                or call_dict.get("call_id")
+            ):
+                msg_call_id = (
+                    raw_msg.get("id")
+                    or raw_msg.get("tool_call_id")
+                    or raw_msg.get("call_id")
+                )
+                if msg_call_id is not None and str(msg_call_id).strip():
+                    call_dict["id"] = str(msg_call_id).strip()
+            calls = _normalize_tool_calls(
+                [call_dict], msg_index, fallback_ids=fallback_ids
+            )
+
+    if not calls and raw_msg.get("name"):
+        calls = _normalize_tool_calls([raw_msg], msg_index, fallback_ids=fallback_ids)
+
+    if not calls:
+        raise ValueError(
+            f"Unable to parse tool_calls from role='tool_call' message at index {msg_index}"
+        )
+    return calls, thinking
+
+
+def _normalize_message_sequence(raw_messages: list[Any]) -> list[ChatMessage]:
+    """Normalize a raw conversation sequence, handling `tool_call` turns and `tool_call_ids`."""
+    messages: list[ChatMessage] = []
+    active_tool_call_ids: list[str] = []
+    matched_tool_call_ids: set[str] = set()
+    last_assistant_accepts_tool_call = False
+
+    for idx, item in enumerate(raw_messages):
+        if not isinstance(item, dict):
+            continue
+        raw_role = str(item.get("role") or item.get("from") or "user").strip().lower()
+
+        if raw_role == "tool_call":
+            parsed_calls, tc_thinking = _parse_tool_call_turn(item, idx)
+            if (
+                messages
+                and messages[-1].role == "assistant"
+                and (not messages[-1].tool_calls or last_assistant_accepts_tool_call)
+            ):
+                messages[-1].tool_calls.extend(parsed_calls)
+                if tc_thinking and not messages[-1].thinking:
+                    messages[-1].thinking = tc_thinking
+            else:
+                messages.append(
+                    ChatMessage(
+                        role="assistant",
+                        content="",
+                        thinking=tc_thinking,
+                        tool_calls=parsed_calls,
+                    )
+                )
+            active_tool_call_ids = [tc.id for tc in messages[-1].tool_calls]
+            matched_tool_call_ids = set()
+            last_assistant_accepts_tool_call = True
+            continue
+
+        msg = _normalize_message_dict(
+            item,
+            idx,
+            active_tool_call_ids=active_tool_call_ids,
+            matched_tool_call_ids=matched_tool_call_ids,
+        )
+        messages.append(msg)
+        if msg.role == "assistant":
+            active_tool_call_ids = [tc.id for tc in msg.tool_calls]
+            matched_tool_call_ids = set()
+            last_assistant_accepts_tool_call = not msg.tool_calls
+        elif msg.role == "tool":
+            if msg.tool_call_id is not None:
+                matched_tool_call_ids.add(msg.tool_call_id)
+            last_assistant_accepts_tool_call = False
+        else:
+            active_tool_call_ids = []
+            matched_tool_call_ids = set()
+            last_assistant_accepts_tool_call = False
+
+    return messages
 
 
 def _first_present(row: dict[str, Any], keys: tuple[str, ...]) -> tuple[str | None, Any]:
@@ -252,8 +561,13 @@ def _normalize_tools(
     if not raw_tools:
         return []
     if isinstance(raw_tools, str):
-        parsed = json.loads(raw_tools)
-        raw_tools = parsed
+        stripped = raw_tools.strip()
+        if not stripped:
+            return []
+        try:
+            raw_tools = json.loads(stripped)
+        except json.JSONDecodeError:
+            return []
     if not isinstance(raw_tools, list):
         return []
     return [dict(item) for item in raw_tools if isinstance(item, dict)]
@@ -291,11 +605,7 @@ def _normalize_messages(
                 break
 
     if raw_messages is not None:
-        messages = [
-            _normalize_message_dict(item, idx)
-            for idx, item in enumerate(raw_messages)
-            if isinstance(item, dict)
-        ]
+        messages = _normalize_message_sequence(raw_messages)
         if system_text and (not messages or messages[0].role != "system"):
             messages.insert(0, ChatMessage(role="system", content=system_text))
         if messages:
@@ -397,6 +707,17 @@ def _normalize_raw_record(
     )
 
 
+def _supports_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return True if `fn` accepts `kwarg` explicitly or via `**kwargs`."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return kwarg in sig.parameters or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+    )
+
+
 def _fetch_hf_rows(source: DataSourceSpec) -> list[dict[str, Any]]:
     """Lazily import `datasets` and fetch rows pinned to `source.revision`."""
     assert_source_verified_for_live_download(source)
@@ -408,11 +729,23 @@ def _fetch_hf_rows(source: DataSourceSpec) -> list[dict[str, Any]]:
             "install the `train` extra or pass fixture_dir for offline execution."
         ) from exc
 
-    dataset = load_dataset(
-        source.repo_id,
-        split="train",
-        revision=source.revision,
-    )
+    load_kwargs: dict[str, Any] = {
+        "split": source.split,
+        "revision": source.revision,
+    }
+    if source.config_name is not None:
+        load_kwargs["name"] = source.config_name
+
+    if source.max_samples is not None and _supports_kwarg(load_dataset, "streaming"):
+        try:
+            dataset = load_dataset(source.repo_id, **load_kwargs, streaming=True)
+        except TypeError as exc:
+            if "streaming" not in str(exc):
+                raise
+            dataset = load_dataset(source.repo_id, **load_kwargs)
+    else:
+        dataset = load_dataset(source.repo_id, **load_kwargs)
+
     rows: list[dict[str, Any]] = []
     for idx, row in enumerate(dataset):
         if source.max_samples is not None and idx >= source.max_samples:

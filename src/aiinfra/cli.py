@@ -937,6 +937,17 @@ def train_cmd(
 
     resolved_work = work_dir or _default_work_dir(run_cfg)
     resolved_drive_run = drive_run_dir or _default_drive_run_dir(run_cfg)
+    resolved_data_dir: Path | None = None
+    if data_dir is not None:
+        resolved_data_dir = _resolve_repo_path(data_dir)
+        expected_train_jsonl = resolved_data_dir / "train.jsonl"
+        if not expected_train_jsonl.is_file():
+            typer.echo(
+                f"Invalid --data-dir: expected prepared training data file {expected_train_jsonl} does not exist.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+
     is_offline_fixture = cpu_micro_smoke or fixture_dir is not None
     execution_mode = "offline_fixture" if is_offline_fixture else "live"
     if is_offline_fixture:
@@ -1010,9 +1021,9 @@ def train_cmd(
         raise typer.Exit(code=1) from exc
 
     try:
-        if data_dir is not None and (data_dir / "train.jsonl").is_file():
-            train_samples = _load_jsonl_samples(data_dir / "train.jsonl")
-            val_path = data_dir / "val.jsonl"
+        if resolved_data_dir is not None:
+            train_samples = _load_jsonl_samples(resolved_data_dir / "train.jsonl")
+            val_path = resolved_data_dir / "val.jsonl"
             val_samples = _load_jsonl_samples(val_path) if val_path.is_file() else []
         else:
             raw_samples = _load_samples_for_mix(run_cfg.data, fixture_dir=fixture_dir)

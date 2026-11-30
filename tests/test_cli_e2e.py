@@ -1874,3 +1874,43 @@ def test_cli_offline_fixture_modes_tagged_and_functional(tmp_path: Path) -> None
     assert train_payload["verification_level"] == "cpu_micro_test"
 
 
+def test_cli_train_fails_fast_when_explicit_data_dir_missing_train_jsonl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty_data_dir = tmp_path / "empty_prepared"
+    empty_data_dir.mkdir()
+    missing_data_dir = tmp_path / "does_not_exist"
+
+    def _forbidden(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("Must fail fast on missing --data-dir/train.jsonl before probing or loading")
+
+    monkeypatch.setattr(cli_mod, "probe_hardware", _forbidden)
+    monkeypatch.setattr(cli_mod, "get_backend", _forbidden)
+    monkeypatch.setattr(cli_mod, "_load_samples_for_mix", _forbidden)
+
+    for bad_dir in (empty_data_dir, missing_data_dir):
+        for extra_flags in ([], ["--cpu-micro-smoke"]):
+            res = runner.invoke(
+                app,
+                [
+                    "train",
+                    "--model",
+                    str(CONFIGS_DIR / "models" / "qwen38_27b_official.yaml"),
+                    "--hardware",
+                    str(CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml"),
+                    "--storage",
+                    str(CONFIGS_DIR / "storage" / "drive_primary.yaml"),
+                    "--data",
+                    str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+                    "--stage",
+                    str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+                    "--data-dir",
+                    str(bad_dir),
+                    *extra_flags,
+                ],
+            )
+            assert res.exit_code != 0
+            assert "train.jsonl" in res.output
+
+
+
