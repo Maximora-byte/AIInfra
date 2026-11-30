@@ -1376,7 +1376,8 @@ def main(argv: list[str] | None = None) -> None:
         data_path=REPO_ROOT / "configs/data/sft_short_compare.yaml",
         stage_path=REPO_ROOT / "configs/stages/sft_short_compare.yaml",
     ).stage
-    decision = select_winning_base(official_snap, huihui_snap, stage_cfg)
+    assert stage_cfg.short_compare_rules is not None
+    decision = select_winning_base(official_snap, huihui_snap, stage_cfg.short_compare_rules)
     decision_path = args.output_dir / "selection_decision.json"
     decision_path.write_text(decision.model_dump_json(indent=2), encoding="utf-8")
 
