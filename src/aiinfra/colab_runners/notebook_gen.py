@@ -151,6 +151,8 @@ import sys
 from pathlib import Path
 
 os.chdir(str(Path(WORK_DIR) / "AIInfra"))
+if str(Path(WORK_DIR) / "AIInfra" / "src") not in sys.path:
+    sys.path.insert(0, str(Path(WORK_DIR) / "AIInfra" / "src"))
 
 from aiinfra.colab_runners.hardware import probe_hardware, validate_hardware_against_profile
 from aiinfra.config_schema import HardwareConfig, StorageConfig, load_yaml_model
