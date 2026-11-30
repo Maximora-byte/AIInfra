@@ -175,6 +175,8 @@ def run_evaluation_suite(
                     "tokens_used": res.tokens_used,
                     "error_encountered": res.error_encountered,
                     "error_recovered": res.error_recovered,
+                    "verifier_output": res.verifier_output,
+                    "turns": [t.model_dump() for t in res.turns],
                 }
             )
         n_tasks = len(real_tasks)

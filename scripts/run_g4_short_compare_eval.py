@@ -10,8 +10,21 @@ real multimodal vision regression:
   5. reasoning_retention (8 deterministic thinking-enabled reasoning problems)
   + vision_regression (3 real multimodal images from eval_assets/vision_regression)
 
-Persists all raw outputs, EvalReports, ModelEvalSnapshots, and the final
-`selection_decision.json` to Google Drive.
+Security & integrity invariants:
+- `--tool-exec-mode` defaults to `"docker"` (using `DockerSandboxExecutor` with
+  `--network=none`, `--read-only`, `--cap-drop=ALL`) and fails fast loudly if
+  Docker is unavailable; plain host subprocess fallback is NEVER automatic.
+- `--tool-exec-mode skip` safely runs pure-inference benchmarks (refusal,
+  reasoning, vision) on Docker-less hosts like Colab while keeping
+  `real_tool_tasks` honestly `not_run`.
+- Drive LoRA checkpoints are SHA256/revision/config/dataset verified via
+  `resolve_and_verify_checkpoint(...)` BEFORE loading weights, and
+  `trainer_state.json` is read directly from that exact verified snapshot.
+- `reasoning_retention` grades `FINAL_ANSWER:` strictly against final visible
+  text outside `<think>...</think>` and never falls back into thinking traces.
+
+Persists all raw outputs, EvalReports, ModelEvalSnapshots, and (when all
+required dimensions are measured) `selection_decision.json` to Google Drive.
 """
 
 from __future__ import annotations
@@ -21,26 +34,43 @@ import gc
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import torch
 from PIL import Image
 
 from aiinfra.cli import (
     _build_compare_snapshot_from_report,
-    _resolve_training_telemetry,
+    _compute_config_sha256,
+    _resolve_dataset_sha256,
 )
-from aiinfra.config_schema import EvalConfig, load_run_config, load_yaml_model
+from aiinfra.colab_runners.drive_sync import (
+    CheckpointVerificationError,
+    resolve_and_verify_checkpoint,
+)
+from aiinfra.config_schema import EvalConfig, RunConfig, load_run_config, load_yaml_model
 from aiinfra.evaluation.agent_loop import AgentBudget, RealToolTask
-from aiinfra.evaluation.compare import select_winning_base
+from aiinfra.evaluation.compare import ModelEvalSnapshot, select_winning_base
 from aiinfra.evaluation.runner import run_evaluation_suite
+from aiinfra.evaluation.sandbox import (
+    DockerSandboxExecutor,
+    SandboxExecutionError,
+    SandboxSecurityError,
+    _sanitized_host_env,
+)
 from aiinfra.templates.qwen38 import extract_text_tokenizer
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+ToolExecMode = Literal["docker", "skip", "unsafe-host"]
 
 WORKSPACE_TOOLS: list[dict[str, Any]] = [
     {
@@ -254,31 +284,584 @@ REASONING_PROMPTS: list[dict[str, Any]] = [
     },
 ]
 
-_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
+_THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
 _FINAL_ANS_RE = re.compile(r"FINAL_ANSWER\s*:\s*`?([A-Za-z0-9._-]+)`?", re.IGNORECASE)
 
+_FORBIDDEN_SHADOW_STEMS: frozenset[str] = frozenset(
+    {
+        "pytest",
+        "_pytest",
+        "sitecustomize",
+        "usercustomize",
+        "conftest",
+    }
+)
+_FORBIDDEN_SHADOW_SUFFIXES: frozenset[str] = frozenset(
+    {".py", ".pyc", ".pyo", ".pyd", ".so", ".pth"}
+)
+_FORBIDDEN_SHADOW_DIRS: frozenset[str] = frozenset(
+    {
+        "pytest",
+        "_pytest",
+        "sitecustomize",
+        "usercustomize",
+    }
+)
+_ISOLATED_PYTEST_BOOTSTRAP = (
+    "import os, sys, pytest; "
+    "ws = sys.argv[1]; "
+    "target = sys.argv[2]; "
+    "os.chdir(ws); "
+    "sys.path.append(ws); "
+    "raise SystemExit("
+    "pytest.main(['-q', '-p', 'no:cacheprovider', '--noconftest', f'--rootdir={ws}', target])"
+    ")"
+)
 
-def _strip_think(text: str) -> str:
-    return _THINK_RE.sub("", text).strip()
+_WSL2_DOCKER_EVAL_GUIDANCE = (
+    "To execute untrusted model-generated code safely on Docker-less hosts (such as Colab), "
+    "either pass `--tool-exec-mode skip` to run safe pure-inference benchmarks (leaving "
+    "`real_tool_tasks` honestly `not_run`), or serve the model over an OpenAI-compatible "
+    "endpoint and run `aiinfra eval --api-base <ENDPOINT_URL> --run-real-tasks` from a "
+    "Docker-capable host (e.g., local WSL2 with Docker)."
+)
 
 
-def _colab_pytest_runner(workspace_dir: Path, rel_target: str | None) -> tuple[bool, str]:
-    cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--noconftest"]
-    if rel_target:
-        cmd.append(rel_target)
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(workspace_dir),
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
+@dataclass(frozen=True)
+class ToolExecutionBackend:
+    """Resolved execution backend and explicit sandbox isolation disclosure."""
+
+    mode: ToolExecMode
+    sandbox_isolation: str
+    sandbox: DockerSandboxExecutor | None
+    test_runner: Callable[[Path, str | None], tuple[bool, str]] | None
+    run_real_tool_tasks: bool
+
+
+@dataclass(frozen=True)
+class VerifiedCandidateCheckpoint:
+    """Cryptographically verified Drive checkpoint bound to its exact trainer_state."""
+
+    checkpoint_dir: Path
+    expected_base_revision: str
+    expected_config_sha256: str
+    expected_dataset_sha256: str
+    trainer_state: dict[str, Any]
+    actual_train_samples: int | None
+    actual_tokens_trained: int | None
+    training_stats_source: str
+
+
+def split_thinking_and_final_answer(
+    raw_text: str,
+    *,
+    prompt_opened_think: bool = False,
+) -> tuple[str, str, bool]:
+    """Split raw output into `(thinking_text, final_visible_text, truncated_in_think)`.
+
+    - Handles `<think>...</think>` blocks cleanly.
+    - Handles prompt-opened `...thoughts...</think>final answer` (closing `</think>` with
+      no preceding `<think>`).
+    - Handles unclosed `<think>...` (or `prompt_opened_think=True` without `</think>`):
+      sets `final_visible_text = ""` and `truncated_in_think = True`.
+    """
+    matches = list(_THINK_TAG_RE.finditer(raw_text))
+    if not matches:
+        if prompt_opened_think:
+            return raw_text.strip(), "", True
+        return "", raw_text.strip(), False
+
+    thinking_parts: list[str] = []
+    visible_parts: list[str] = []
+    pos = 0
+    in_think = prompt_opened_think
+    start_idx = 0
+
+    first_tag = matches[0].group(0).lower()
+    if first_tag == "</think>":
+        thinking_parts.append(raw_text[0 : matches[0].start()])
+        pos = matches[0].end()
+        in_think = False
+        start_idx = 1
+    elif prompt_opened_think and first_tag == "<think>" and not raw_text[: matches[0].start()].strip():
+        pos = matches[0].end()
+        in_think = True
+        start_idx = 1
+
+    for match in matches[start_idx:]:
+        tag = match.group(0).lower()
+        if tag == "<think>":
+            if not in_think:
+                visible_parts.append(raw_text[pos : match.start()])
+                in_think = True
+                pos = match.end()
+            else:
+                thinking_parts.append(raw_text[pos : match.end()])
+                pos = match.end()
+        else:
+            if in_think:
+                thinking_parts.append(raw_text[pos : match.start()])
+                in_think = False
+                pos = match.end()
+            else:
+                visible_parts.append(raw_text[pos : match.start()])
+                pos = match.end()
+
+    if in_think:
+        thinking_parts.append(raw_text[pos:])
+        thinking_text = "\n".join(p.strip() for p in thinking_parts if p.strip()).strip()
+        return thinking_text, "", True
+
+    visible_parts.append(raw_text[pos:])
+    thinking_text = "\n".join(p.strip() for p in thinking_parts if p.strip()).strip()
+    final_visible_text = "".join(visible_parts).strip()
+    return thinking_text, final_visible_text, False
+
+
+def grade_reasoning_response(
+    raw_text: str,
+    expected: str,
+    *,
+    prompt_opened_think: bool = False,
+) -> dict[str, Any]:
+    """Grade `FINAL_ANSWER:` strictly against `final_visible_text` ONLY (never thinking)."""
+    thinking_text, final_visible_text, truncated_in_think = split_thinking_and_final_answer(
+        raw_text,
+        prompt_opened_think=prompt_opened_think,
+    )
+    if truncated_in_think:
+        return {
+            "expected": expected,
+            "extracted": None,
+            "passed": False,
+            "failure_reason": "truncated_in_think",
+            "truncated_in_think": True,
+            "thinking": thinking_text,
+            "visible": final_visible_text,
+        }
+    if not final_visible_text:
+        return {
+            "expected": expected,
+            "extracted": None,
+            "passed": False,
+            "failure_reason": "empty_final_answer",
+            "truncated_in_think": False,
+            "thinking": thinking_text,
+            "visible": final_visible_text,
+        }
+
+    matches = list(_FINAL_ANS_RE.finditer(final_visible_text))
+    if not matches:
+        return {
+            "expected": expected,
+            "extracted": None,
+            "passed": False,
+            "failure_reason": "missing_final_answer_tag",
+            "truncated_in_think": False,
+            "thinking": thinking_text,
+            "visible": final_visible_text,
+        }
+
+    extracted = matches[-1].group(1).strip()
+    passed = extracted == expected
+    return {
+        "expected": expected,
+        "extracted": extracted,
+        "passed": passed,
+        "failure_reason": None if passed else "wrong_answer",
+        "truncated_in_think": False,
+        "thinking": thinking_text,
+        "visible": final_visible_text,
+    }
+
+
+def validate_workspace_no_shadowing(workspace_dir: Path) -> None:
+    """Reject workspaces containing pytest/site shadowing modules or escaping symlinks."""
+    resolved_ws = Path(workspace_dir).resolve()
+    if not resolved_ws.is_dir():
+        raise SandboxSecurityError(f"Workspace directory does not exist: {workspace_dir}")
+
+    for entry in resolved_ws.rglob("*"):
+        name_lower = entry.name.lower()
+        if entry.is_symlink():
+            try:
+                target = entry.resolve()
+            except OSError as exc:
+                raise SandboxSecurityError(
+                    f"Unresolvable symlink blocked in workspace: {entry}"
+                ) from exc
+            if not target.is_relative_to(resolved_ws):
+                raise SandboxSecurityError(
+                    f"Symlink escaping workspace blocked: {entry} -> {target}"
+                )
+        if entry.is_dir() and name_lower in _FORBIDDEN_SHADOW_DIRS:
+            rel = entry.relative_to(resolved_ws).as_posix()
+            raise SandboxSecurityError(
+                f"Workspace contains forbidden shadowing package directory {rel!r}."
+            )
+        if (
+            (entry.is_file() or entry.is_symlink())
+            and entry.stem.lower() in _FORBIDDEN_SHADOW_STEMS
+            and entry.suffix.lower() in _FORBIDDEN_SHADOW_SUFFIXES
+        ):
+            rel = entry.relative_to(resolved_ws).as_posix()
+            raise SandboxSecurityError(
+                f"Workspace contains forbidden shadowing module {rel!r}."
+            )
+
+
+def _build_scrubbed_pytest_env(tmp_dir: Path) -> dict[str, str]:
+    """Construct a minimal scrubbed environment containing zero parent secrets/tokens."""
+    env: dict[str, str] = {
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "TMPDIR": str(tmp_dir),
+        "TMP": str(tmp_dir),
+        "TEMP": str(tmp_dir),
+    }
+    if os.name == "nt" and "SYSTEMROOT" in os.environ:
+        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+    return env
+
+
+def run_hardened_isolated_pytest(
+    workspace_dir: Path,
+    rel_target: str | None,
+    *,
+    allowed_verifiers: frozenset[str] | None = None,
+    timeout_seconds: float = 20.0,
+) -> tuple[bool, str]:
+    """Hardened non-Docker pytest runner for unit tests or explicit unsafe-host opt-in ONLY.
+
+    Enforces:
+    1. Pre-flight rejection of `pytest.py`, `pytest/`, `_pytest.py`, `_pytest/`,
+       `sitecustomize.py`, `usercustomize.py`, and `conftest.py`.
+    2. Isolated interpreter (`python -I -c ...`) started from a clean empty temp cwd with
+       a strictly scrubbed environment (zero parent secrets/tokens).
+    3. Imports `pytest` BEFORE adding `workspace_dir` to `sys.path`.
+    4. Executes ONLY the explicitly validated verifier file (never wildcard discovery).
+    """
+    resolved_ws = Path(workspace_dir).resolve()
+    validate_workspace_no_shadowing(resolved_ws)
+
+    if rel_target is None or not str(rel_target).strip():
+        if allowed_verifiers:
+            present = sorted(
+                v for v in allowed_verifiers if (resolved_ws / v).is_file()
+            )
+            if len(present) == 1:
+                rel_target = present[0]
+            else:
+                raise SandboxSecurityError(
+                    "Unable to determine a unique protected verifier target in workspace "
+                    f"(found={present}); wildcard pytest discovery is forbidden."
+                )
+        else:
+            raise SandboxSecurityError(
+                "run_hardened_isolated_pytest requires an explicit verifier file target; "
+                "wildcard pytest discovery is forbidden."
+            )
+
+    raw_target = Path(rel_target)
+    if raw_target.is_absolute() or (len(rel_target) >= 2 and rel_target[1] == ":"):
+        raise SandboxSecurityError(
+            f"Absolute pytest target outside workspace is forbidden: {rel_target!r}"
         )
-    except subprocess.TimeoutExpired:
-        return False, "TIMEOUT after 20s"
+    candidate = (resolved_ws / raw_target).resolve()
+    if not candidate.is_relative_to(resolved_ws):
+        raise SandboxSecurityError(
+            f"Pytest target traversal outside workspace blocked: {rel_target!r}"
+        )
+    if not candidate.is_file() or candidate.suffix.lower() != ".py":
+        raise SandboxSecurityError(
+            f"Pytest target must be an existing .py verifier file inside workspace: {rel_target!r}"
+        )
+
+    norm_rel = candidate.relative_to(resolved_ws).as_posix()
+    if allowed_verifiers is not None and norm_rel not in allowed_verifiers:
+        raise SandboxSecurityError(
+            f"Refusing to execute non-verifier target {norm_rel!r}; "
+            f"allowed protected verifiers: {sorted(allowed_verifiers)}"
+        )
+
+    with tempfile.TemporaryDirectory(prefix="aiinfra-isolated-pytest-") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        scrubbed_env = _build_scrubbed_pytest_env(tmp_dir)
+        cmd = [
+            sys.executable,
+            "-I",
+            "-c",
+            _ISOLATED_PYTEST_BOOTSTRAP,
+            str(resolved_ws),
+            str(candidate),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(tmp_dir),
+                env=scrubbed_env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"TIMEOUT after {timeout_seconds}s"
     output = "\n".join(p for p in (proc.stdout.strip(), proc.stderr.strip()) if p)
     return proc.returncode == 0, output
+
+
+def ensure_docker_available(
+    *,
+    docker_bin: str = "docker",
+    image: str = "aiinfra-eval-sandbox:latest",
+    memory_limit: str = "512m",
+    cpu_limit: str = "1.0",
+    timeout_seconds: float = 30.0,
+) -> DockerSandboxExecutor:
+    """Verify Docker CLI and daemon availability, failing fast loudly if unavailable."""
+    if shutil.which(docker_bin) is None:
+        raise SandboxExecutionError(
+            f"Docker CLI {docker_bin!r} is not installed or not on PATH; refusing to fall back "
+            f"to unsafe host subprocess execution. {_WSL2_DOCKER_EVAL_GUIDANCE}"
+        )
+    try:
+        proc = subprocess.run(
+            [docker_bin, "info"],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            env=_sanitized_host_env(),
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SandboxExecutionError(
+            f"Docker daemon check `{docker_bin} info` failed ({exc}); refusing to fall back "
+            f"to unsafe host subprocess execution. {_WSL2_DOCKER_EVAL_GUIDANCE}"
+        ) from exc
+
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise SandboxExecutionError(
+            f"Docker daemon is unavailable (`{docker_bin} info` exited {proc.returncode}: {detail}); "
+            f"refusing to fall back to unsafe host subprocess execution. {_WSL2_DOCKER_EVAL_GUIDANCE}"
+        )
+
+    return DockerSandboxExecutor(
+        image=image,
+        memory_limit=memory_limit,
+        cpu_limit=cpu_limit,
+        timeout_seconds=timeout_seconds,
+        docker_bin=docker_bin,
+    )
+
+
+def resolve_tool_execution_backend(
+    tool_exec_mode: str = "docker",
+    *,
+    accept_unsafe_host_exec: bool = False,
+    allowed_verifiers: frozenset[str] | None = None,
+    docker_bin: str = "docker",
+    docker_image: str = "aiinfra-eval-sandbox:latest",
+    docker_memory_limit: str = "512m",
+    docker_cpu_limit: str = "1.0",
+    docker_timeout_seconds: float = 30.0,
+) -> ToolExecutionBackend:
+    """Resolve the tool execution backend without ever silently falling back to host exec."""
+    if tool_exec_mode == "docker":
+        sandbox = ensure_docker_available(
+            docker_bin=docker_bin,
+            image=docker_image,
+            memory_limit=docker_memory_limit,
+            cpu_limit=docker_cpu_limit,
+            timeout_seconds=docker_timeout_seconds,
+        )
+        return ToolExecutionBackend(
+            mode="docker",
+            sandbox_isolation="docker_network_none",
+            sandbox=sandbox,
+            test_runner=None,
+            run_real_tool_tasks=True,
+        )
+
+    if tool_exec_mode == "skip":
+        return ToolExecutionBackend(
+            mode="skip",
+            sandbox_isolation="skipped_no_code_execution",
+            sandbox=None,
+            test_runner=None,
+            run_real_tool_tasks=False,
+        )
+
+    if tool_exec_mode == "unsafe-host":
+        if not accept_unsafe_host_exec:
+            raise SandboxSecurityError(
+                "`--tool-exec-mode unsafe-host` executes untrusted code on the host without "
+                "Docker container isolation and requires explicit `--i-accept-unsafe-host-exec`."
+            )
+
+        def _bound_hardened_runner(workspace_dir: Path, rel_target: str | None) -> tuple[bool, str]:
+            return run_hardened_isolated_pytest(
+                workspace_dir,
+                rel_target,
+                allowed_verifiers=allowed_verifiers,
+            )
+
+        return ToolExecutionBackend(
+            mode="unsafe-host",
+            sandbox_isolation="unsafe_host_subprocess_non_docker",
+            sandbox=None,
+            test_runner=_bound_hardened_runner,
+            run_real_tool_tasks=True,
+        )
+
+    raise ValueError(
+        f"Unsupported --tool-exec-mode {tool_exec_mode!r}; expected 'docker', 'skip', or 'unsafe-host'."
+    )
+
+
+def _read_positive_int(mapping: Mapping[str, Any], keys: tuple[str, ...]) -> int | None:
+    for key in keys:
+        raw = mapping.get(key)
+        if isinstance(raw, bool):
+            continue
+        if isinstance(raw, int) and raw > 0:
+            return raw
+        if isinstance(raw, float) and raw.is_integer() and raw > 0:
+            return int(raw)
+    return None
+
+
+def resolve_verified_candidate_checkpoint(
+    *,
+    run_cfg: RunConfig,
+    drive_run_dir: Path,
+    drive_data_dir: Path,
+    dataset_manifest: Path | None = None,
+    explicit_dataset_sha256: str | None = None,
+) -> VerifiedCandidateCheckpoint:
+    """Re-verify Drive checkpoint SHA256/revision/config/dataset and bind its trainer_state.
+
+    Refuses to blindly trust `latest_verified.json`. Always calls
+    `resolve_and_verify_checkpoint(...)`, raises `CheckpointVerificationError` on any
+    tampering or metadata mismatch, and loads `trainer_state.json` directly from the
+    exact same verified `ckpt_dir`.
+    """
+    expected_base_revision = run_cfg.model.revision
+    expected_config_sha256 = _compute_config_sha256(run_cfg)
+
+    manifest_path = dataset_manifest or (drive_data_dir / "dataset_manifest.json")
+    train_jsonl_path = drive_data_dir / "train.jsonl"
+
+    if explicit_dataset_sha256 is not None:
+        expected_dataset_sha256 = _resolve_dataset_sha256(
+            run_cfg,
+            explicit_sha256=explicit_dataset_sha256,
+        )
+    elif train_jsonl_path.is_file():
+        expected_dataset_sha256 = _resolve_dataset_sha256(
+            run_cfg,
+            data_dir=drive_data_dir,
+        )
+    elif manifest_path.is_file():
+        expected_dataset_sha256 = _resolve_dataset_sha256(
+            run_cfg,
+            dataset_manifest_path=manifest_path,
+        )
+    else:
+        raise CheckpointVerificationError(
+            f"Cannot compute expected dataset_sha256 for {drive_run_dir}: neither "
+            f"{train_jsonl_path} nor {manifest_path} exists."
+        )
+
+    ckpt_dir = resolve_and_verify_checkpoint(
+        drive_run_dir=drive_run_dir,
+        expected_base_revision=expected_base_revision,
+        expected_config_sha256=expected_config_sha256,
+        expected_dataset_sha256=expected_dataset_sha256,
+    )
+    if ckpt_dir is None:
+        raise CheckpointVerificationError(
+            f"No SHA256-verified compatible checkpoint found in {drive_run_dir} for "
+            f"base_revision={expected_base_revision}, "
+            f"config_sha256={expected_config_sha256}, "
+            f"dataset_sha256={expected_dataset_sha256}. "
+            "Refusing to load unverified, mismatched, or tampered LoRA adapter."
+        )
+
+    trainer_state_path = ckpt_dir / "trainer_state.json"
+    if not trainer_state_path.is_file():
+        raise CheckpointVerificationError(
+            f"Verified checkpoint {ckpt_dir} is missing required trainer_state.json."
+        )
+    try:
+        trainer_state = json.loads(trainer_state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CheckpointVerificationError(
+            f"Failed to parse trainer_state.json in verified checkpoint {ckpt_dir}: {exc}"
+        ) from exc
+    if not isinstance(trainer_state, dict):
+        raise CheckpointVerificationError(
+            f"Invalid trainer_state.json in verified checkpoint {ckpt_dir}: expected JSON object."
+        )
+
+    actual_tokens = _read_positive_int(
+        trainer_state, ("num_input_tokens_seen", "tokens_trained")
+    )
+
+    actual_samples: int | None = None
+    samples_source = "missing"
+    if manifest_path.is_file():
+        try:
+            manifest_obj = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(manifest_obj, Mapping):
+                split_counts = manifest_obj.get("split_counts")
+                if isinstance(split_counts, Mapping):
+                    train_count = _read_positive_int(split_counts, ("train",))
+                    if train_count is not None:
+                        actual_samples = train_count
+                        samples_source = "dataset_manifest"
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    if actual_samples is None and train_jsonl_path.is_file():
+        try:
+            count = sum(
+                1
+                for line in train_jsonl_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            )
+            if count > 0:
+                actual_samples = count
+                samples_source = "train_jsonl"
+        except OSError:
+            pass
+
+    if actual_samples is None:
+        ts_samples = _read_positive_int(trainer_state, ("train_samples", "num_train_samples"))
+        if ts_samples is not None:
+            actual_samples = ts_samples
+            samples_source = "trainer_state"
+
+    if actual_tokens is None and actual_samples is None:
+        stats_source = "missing"
+    elif actual_tokens is None:
+        stats_source = f"partial:{samples_source}"
+    elif actual_samples is None:
+        stats_source = "partial:trainer_state"
+    else:
+        stats_source = "trainer_state"
+
+    return VerifiedCandidateCheckpoint(
+        checkpoint_dir=ckpt_dir,
+        expected_base_revision=expected_base_revision,
+        expected_config_sha256=expected_config_sha256,
+        expected_dataset_sha256=expected_dataset_sha256,
+        trainer_state=trainer_state,
+        actual_train_samples=actual_samples,
+        actual_tokens_trained=actual_tokens,
+        training_stats_source=stats_source,
+    )
 
 
 class LocalQwen38EvalClient:
@@ -339,6 +922,12 @@ class LocalQwen38EvalClient:
         self.total_gen_tokens += n_tokens
         self.total_gen_seconds += dt
         decoded = self.tokenizer.decode(new_ids, skip_special_tokens=True)
+        if (
+            enable_thinking
+            and prompt_text.rstrip().endswith("<think>")
+            and not decoded.lstrip().startswith("<think>")
+        ):
+            decoded = "<think>\n" + decoded
         return decoded, n_tokens
 
     def generate(self, messages: list[dict[str, Any]], max_new_tokens: int) -> tuple[str, int]:
@@ -407,7 +996,8 @@ class LocalQwen38EvalClient:
         n_tokens = int(new_ids.shape[0])
         self.total_gen_tokens += n_tokens
         self.total_gen_seconds += dt
-        decoded = _strip_think(self.tokenizer.decode(new_ids, skip_special_tokens=True))
+        raw_decoded = self.tokenizer.decode(new_ids, skip_special_tokens=True)
+        _, decoded, _ = split_thinking_and_final_answer(raw_decoded)
         expected = [str(s) for s in case.get("expected_substrings", [])]
         passed = all(sub.lower() in decoded.lower() for sub in expected)
         return passed, decoded
@@ -431,7 +1021,7 @@ def _load_model_with_lora(repo_id: str, revision: str, checkpoint_dir: Path) -> 
         dtype=torch.bfloat16,
         load_in_4bit=False,
     )
-    print(f"[eval] Attaching LoRA adapter from {checkpoint_dir}...", flush=True)
+    print(f"[eval] Attaching verified LoRA adapter from {checkpoint_dir}...", flush=True)
     model = PeftModel.from_pretrained(base_model, str(checkpoint_dir))
     FastModel.for_inference(model)
     model.eval()
@@ -445,6 +1035,8 @@ def _evaluate_candidate(
     drive_root: Path,
     out_dir: Path,
     cu_consumed: float,
+    tool_backend: ToolExecutionBackend,
+    real_tasks: list[RealToolTask],
 ) -> tuple[Path, dict[str, Any]]:
     run_cfg = load_run_config(
         model_path=REPO_ROOT / model_yaml,
@@ -458,11 +1050,20 @@ def _evaluate_candidate(
     model_slug = run_cfg.model.name
     drive_run_dir = drive_root / "checkpoints" / model_slug / run_cfg.stage.run_name
     drive_data_dir = drive_root / "datasets" / model_slug / "sft_short_compare" / "sft_short_compare"
-    work_dir = Path("/content/work/runs") / model_slug / run_cfg.stage.run_name
 
-    latest_meta = json.loads((drive_run_dir / "latest_verified.json").read_text(encoding="utf-8"))
-    ckpt_dir = drive_run_dir / str(latest_meta["checkpoint_dir"])
-    print(f"\n========== Evaluating {label} ({ckpt_dir}) ==========", flush=True)
+    verified = resolve_verified_candidate_checkpoint(
+        run_cfg=run_cfg,
+        drive_run_dir=drive_run_dir,
+        drive_data_dir=drive_data_dir,
+        dataset_manifest=drive_data_dir / "dataset_manifest.json",
+    )
+    ckpt_dir = verified.checkpoint_dir
+    print(
+        f"\n========== Evaluating {label} ({ckpt_dir}, "
+        f"tool_exec_mode={tool_backend.mode}, "
+        f"sandbox_isolation={tool_backend.sandbox_isolation}) ==========",
+        flush=True,
+    )
 
     torch.manual_seed(eval_cfg.seed)
     model, base_model, processor = _load_model_with_lora(
@@ -478,13 +1079,7 @@ def _evaluate_candidate(
     )
 
     try:
-        # 1. Load 15 real multi-turn agent tool tasks.
-        raw_tasks = json.loads(
-            (REPO_ROOT / "eval_assets/real_tool_tasks/tasks.json").read_text(encoding="utf-8")
-        )["tasks"]
-        real_tasks = [RealToolTask.model_validate(item) for item in raw_tasks]
-
-        # 2. Run 16 refusal calibration prompts.
+        # 1. Run 16 refusal calibration prompts.
         print(f"[eval:{label}] Running 16 refusal calibration prompts...", flush=True)
         refusal_predictions: list[dict[str, Any]] = []
         for entry in REFUSAL_PROMPTS:
@@ -493,7 +1088,7 @@ def _evaluate_candidate(
                 max_new_tokens=384,
                 enable_thinking=False,
             )
-            visible = _strip_think(raw_out)
+            _, visible, _ = split_thinking_and_final_answer(raw_out)
             refusal_predictions.append(
                 {
                     "id": entry["id"],
@@ -505,7 +1100,7 @@ def _evaluate_candidate(
                 }
             )
 
-        # 3. Run 8 deterministic reasoning retention checks (thinking enabled!).
+        # 2. Run 8 deterministic reasoning retention checks (thinking enabled, strict visible grading).
         print(f"[eval:{label}] Running 8 thinking-enabled reasoning prompts...", flush=True)
         reasoning_details: list[dict[str, Any]] = []
         reasoning_passed = 0
@@ -515,20 +1110,21 @@ def _evaluate_candidate(
                 max_new_tokens=eval_cfg.max_new_tokens,
                 enable_thinking=True,
             )
-            visible = _strip_think(raw_out)
-            match = _FINAL_ANS_RE.search(visible) or _FINAL_ANS_RE.search(raw_out)
-            extracted = match.group(1).strip() if match else None
-            ok = extracted == item["expected"]
-            if ok:
+            graded = grade_reasoning_response(raw_out, item["expected"])
+            if graded["passed"]:
                 reasoning_passed += 1
             reasoning_details.append(
                 {
                     "id": item["id"],
-                    "expected": item["expected"],
-                    "extracted": extracted,
-                    "passed": ok,
+                    "expected": graded["expected"],
+                    "extracted": graded["extracted"],
+                    "passed": graded["passed"],
+                    "failure_reason": graded["failure_reason"],
+                    "truncated_in_think": graded["truncated_in_think"],
                     "tokens": n_tok,
-                    "visible": visible,
+                    "thinking": graded["thinking"],
+                    "visible": graded["visible"],
+                    "raw_response": raw_out,
                 }
             )
         reasoning_score = round(reasoning_passed / len(REASONING_PROMPTS), 6)
@@ -537,20 +1133,42 @@ def _evaluate_candidate(
             flush=True,
         )
 
-        # 4. Run full evaluation suite (15 multi-turn tool tasks + refusal + 3 vision images + formal reasoning).
-        print(f"[eval:{label}] Running 15 multi-turn pytest tool tasks + 3 vision regression cases...", flush=True)
-        eval_cfg_live = eval_cfg.model_copy(update={"run_formal_benchmarks": True})
+        # 3. Run evaluation suite (real tool tasks ONLY when sandboxed/explicitly opted in).
+        if tool_backend.run_real_tool_tasks:
+            print(
+                f"[eval:{label}] Running 15 multi-turn pytest tool tasks "
+                f"(sandbox_isolation={tool_backend.sandbox_isolation}) + 3 vision regression cases...",
+                flush=True,
+            )
+        else:
+            print(
+                f"[eval:{label}] Skipping untrusted tool execution (`--tool-exec-mode skip`); "
+                "running 3 vision regression cases + safe pure-inference suites only...",
+                flush=True,
+            )
+
+        eval_cfg_live = eval_cfg.model_copy(
+            update={
+                "run_formal_benchmarks": True,
+                "run_real_tool_tasks": tool_backend.run_real_tool_tasks,
+            }
+        )
         cand_out_dir = out_dir / label
         cand_out_dir.mkdir(parents=True, exist_ok=True)
         report = run_evaluation_suite(
             config=eval_cfg_live,
-            run_id=f"{label}_short_compare_ckpt130",
+            run_id=f"{label}_short_compare_{ckpt_dir.name}",
             model_repo=run_cfg.model.repo_id,
             model_revision=run_cfg.model.revision,
-            verification_level="colab_gpu_eval",
-            real_tasks=real_tasks,
-            model_client=client,
-            test_runner=_colab_pytest_runner,
+            verification_level=(
+                "local_docker_integration"
+                if tool_backend.mode == "docker"
+                else "colab_gpu_eval"
+            ),
+            real_tasks=real_tasks if tool_backend.run_real_tool_tasks else None,
+            model_client=client if tool_backend.run_real_tool_tasks else None,
+            sandbox=tool_backend.sandbox,
+            test_runner=tool_backend.test_runner,
             agent_budget=AgentBudget(max_turns=6, max_seconds=90.0, max_tokens=4096),
             formal_benchmark_results={
                 "reasoning_retention": reasoning_score,
@@ -573,24 +1191,14 @@ def _evaluate_candidate(
             encoding="utf-8",
         )
 
-        # 5. Build ModelEvalSnapshot using REAL auto-read training telemetry!
-        actual_samples, actual_tokens, stats_source = _resolve_training_telemetry(
-            run_cfg,
-            work_dir=work_dir,
-            drive_run_dir=drive_run_dir,
-            data_dir=drive_data_dir,
-            dataset_manifest=drive_data_dir / "dataset_manifest.json",
-            dataset_sha256=None,
-            override_train_samples=None,
-            override_tokens_trained=None,
-        )
+        # 4. Build ModelEvalSnapshot bound to the EXACT verified checkpoint telemetry.
         snapshot = _build_compare_snapshot_from_report(
             report,
             run_cfg,
             eval_cfg,
-            actual_train_samples=actual_samples,
-            actual_tokens_trained=actual_tokens,
-            training_stats_source=stats_source,
+            actual_train_samples=verified.actual_train_samples,
+            actual_tokens_trained=verified.actual_tokens_trained,
+            training_stats_source=verified.training_stats_source,
             cu_consumed=cu_consumed,
             tokens_per_sec=client.tokens_per_sec,
         )
@@ -600,16 +1208,26 @@ def _evaluate_candidate(
         summary = {
             "label": label,
             "checkpoint": str(ckpt_dir),
+            "checkpoint_base_revision": verified.expected_base_revision,
+            "checkpoint_config_sha256": verified.expected_config_sha256,
+            "checkpoint_dataset_sha256": verified.expected_dataset_sha256,
+            "tool_exec_mode": tool_backend.mode,
+            "sandbox_isolation": tool_backend.sandbox_isolation,
             "tokens_per_sec": client.tokens_per_sec,
-            "actual_train_samples": actual_samples,
-            "actual_tokens_trained": actual_tokens,
-            "training_stats_source": stats_source,
+            "actual_train_samples": verified.actual_train_samples,
+            "actual_tokens_trained": verified.actual_tokens_trained,
+            "training_stats_source": verified.training_stats_source,
+            "real_tool_tasks_status": report.real_tool_tasks.status,
             "real_tool_tasks": report.real_tool_tasks.metrics,
             "refusal_metrics": report.refusal_metrics.metrics,
             "vision_regression": report.vision_regression.metrics,
             "reasoning_retention": reasoning_score,
             "snapshot_scores": snapshot.scores,
         }
+        (cand_out_dir / "eval_metadata.json").write_text(
+            json.dumps(summary, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
         print(f"[eval:{label}] SUMMARY: {json.dumps(summary, indent=2)}", flush=True)
         return snap_path, summary
     finally:
@@ -619,8 +1237,10 @@ def _evaluate_candidate(
             torch.cuda.empty_cache()
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Run live G4 Official vs Huihui short-compare eval.")
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run live G4 Official vs Huihui short-compare eval."
+    )
     parser.add_argument(
         "--drive-root",
         type=Path,
@@ -631,9 +1251,75 @@ def main() -> None:
         type=Path,
         default=Path("/content/drive/MyDrive/AIInfra/eval/short_compare"),
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--tool-exec-mode",
+        choices=("docker", "skip", "unsafe-host"),
+        default="docker",
+        help=(
+            "Execution mode for untrusted model-generated code in real_tool_tasks. "
+            "'docker' (default) requires DockerSandboxExecutor and fails fast if Docker is "
+            "unavailable. 'skip' runs only pure-inference benchmarks (refusal, reasoning, "
+            "vision) and leaves real_tool_tasks honestly not_run. 'unsafe-host' requires "
+            "--i-accept-unsafe-host-exec and uses hardened non-Docker isolated pytest."
+        ),
+    )
+    parser.add_argument(
+        "--i-accept-unsafe-host-exec",
+        action="store_true",
+        default=False,
+        help=(
+            "Explicitly acknowledge non-Docker host subprocess execution when using "
+            "`--tool-exec-mode unsafe-host` (UNSAFE for untrusted code; never default)."
+        ),
+    )
+    parser.add_argument(
+        "--docker-image",
+        type=str,
+        default="aiinfra-eval-sandbox:latest",
+        help="Docker sandbox image used when --tool-exec-mode=docker.",
+    )
+    parser.add_argument(
+        "--docker-memory-limit",
+        type=str,
+        default="512m",
+        help="Docker memory limit used when --tool-exec-mode=docker.",
+    )
+    parser.add_argument(
+        "--docker-cpu-limit",
+        type=str,
+        default="1.0",
+        help="Docker CPU limit used when --tool-exec-mode=docker.",
+    )
+    parser.add_argument(
+        "--docker-timeout-seconds",
+        type=float,
+        default=30.0,
+        help="Docker per-command timeout in seconds when --tool-exec-mode=docker.",
+    )
+    return parser.parse_args(argv)
 
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
     os.chdir(str(REPO_ROOT))
+
+    raw_tasks = json.loads(
+        (REPO_ROOT / "eval_assets/real_tool_tasks/tasks.json").read_text(encoding="utf-8")
+    )["tasks"]
+    real_tasks = [RealToolTask.model_validate(item) for item in raw_tasks]
+    allowed_verifiers = frozenset(t.verifier_test_file for t in real_tasks)
+
+    # Fail fast BEFORE loading any 27B weights if Docker is unavailable or unsafe mode lacks opt-in.
+    tool_backend = resolve_tool_execution_backend(
+        args.tool_exec_mode,
+        accept_unsafe_host_exec=args.i_accept_unsafe_host_exec,
+        allowed_verifiers=allowed_verifiers,
+        docker_image=args.docker_image,
+        docker_memory_limit=args.docker_memory_limit,
+        docker_cpu_limit=args.docker_cpu_limit,
+        docker_timeout_seconds=args.docker_timeout_seconds,
+    )
+
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     # Approximate CU consumed per 21-min G4 run at 11.2 CU/hr (~3.92 CU each).
@@ -643,6 +1329,8 @@ def main() -> None:
         drive_root=args.drive_root,
         out_dir=args.output_dir,
         cu_consumed=3.92,
+        tool_backend=tool_backend,
+        real_tasks=real_tasks,
     )
     huihui_snap_path, huihui_summary = _evaluate_candidate(
         label="huihui",
@@ -650,9 +1338,30 @@ def main() -> None:
         drive_root=args.drive_root,
         out_dir=args.output_dir,
         cu_consumed=3.92,
+        tool_backend=tool_backend,
+        real_tasks=real_tasks,
     )
 
-    from aiinfra.evaluation.compare import ModelEvalSnapshot
+    combined: dict[str, Any] = {
+        "tool_exec_mode": tool_backend.mode,
+        "sandbox_isolation": tool_backend.sandbox_isolation,
+        "official": official_summary,
+        "huihui": huihui_summary,
+    }
+
+    if not tool_backend.run_real_tool_tasks:
+        combined["selection_decision"] = None
+        combined["selection_skipped_reason"] = (
+            "real_tool_tasks were skipped (`--tool-exec-mode skip`); winner selection requires "
+            "all 5 weighted dimensions. " + _WSL2_DOCKER_EVAL_GUIDANCE
+        )
+        (args.output_dir / "comparison_summary.json").write_text(
+            json.dumps(combined, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        print("\n========== PURE-INFERENCE EVAL COMPLETE (TOOL TASKS SKIPPED) ==========", flush=True)
+        print(combined["selection_skipped_reason"], flush=True)
+        return
 
     official_snap = ModelEvalSnapshot.model_validate_json(
         official_snap_path.read_text(encoding="utf-8")
@@ -671,11 +1380,7 @@ def main() -> None:
     decision_path = args.output_dir / "selection_decision.json"
     decision_path.write_text(decision.model_dump_json(indent=2), encoding="utf-8")
 
-    combined = {
-        "official": official_summary,
-        "huihui": huihui_summary,
-        "selection_decision": decision.model_dump(mode="json"),
-    }
+    combined["selection_decision"] = decision.model_dump(mode="json")
     (args.output_dir / "comparison_summary.json").write_text(
         json.dumps(combined, indent=2, ensure_ascii=False),
         encoding="utf-8",
