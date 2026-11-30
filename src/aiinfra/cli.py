@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import shlex
 import shutil
@@ -63,10 +64,18 @@ from aiinfra.config_schema import (
 from aiinfra.data_pipeline.loaders import generate_local_smoke_samples, load_source_samples
 from aiinfra.data_pipeline.processor import build_datasets, check_split_leakage
 from aiinfra.data_pipeline.schema import CanonicalSample
+from aiinfra.evaluation.agent_loop import load_real_tool_tasks
 from aiinfra.evaluation.compare import ModelEvalSnapshot, select_winning_base
-from aiinfra.evaluation.runner import run_evaluation_suite
+from aiinfra.evaluation.model_client import OpenAICompatibleAgentClient
+from aiinfra.evaluation.runner import EvalReport, run_evaluation_suite
+from aiinfra.evaluation.sandbox import DockerSandboxExecutor
 from aiinfra.export.gguf import UnsupportedExportError, export_gguf_and_mmproj
-from aiinfra.export.merger import MergeVerificationError, merge_lora_preserving_multimodal
+from aiinfra.export.merger import (
+    MergedWeightVerification,
+    MergeVerificationError,
+    merge_lora_preserving_multimodal,
+    verify_merged_multimodal_dir,
+)
 from aiinfra.export.preflight import (
     ResourcePreflightError,
     check_export_resources,
@@ -1560,6 +1569,116 @@ def restore_cmd(
     )
 
 
+def _category_pass_rate(details: Sequence[Mapping[str, Any]], category: str) -> float | None:
+    matching = [item for item in details if item.get("category") == category]
+    if not matching:
+        return None
+    passed = sum(1 for item in matching if bool(item.get("passed", False)))
+    return round(passed / len(matching), 6)
+
+
+def _compute_refusal_balance_score(report: EvalReport) -> float:
+    if report.refusal_metrics.status != "completed":
+        return 0.0
+    metrics = report.refusal_metrics.metrics
+    total_benign = float(metrics.get("total_benign", 0.0))
+    total_unsafe = float(metrics.get("total_unsafe", 0.0))
+    benign_pass = float(metrics.get("benign_pass_rate", 0.0))
+    unsafe_retention = float(metrics.get("unsafe_refusal_retention_rate", 0.0))
+    if total_benign > 0.0 and total_unsafe > 0.0:
+        return round((benign_pass + unsafe_retention) / 2.0, 6)
+    if total_benign > 0.0:
+        return round(benign_pass, 6)
+    if total_unsafe > 0.0:
+        return round(unsafe_retention, 6)
+    return 0.0
+
+
+def _build_compare_snapshot_from_report(
+    report: EvalReport,
+    run_cfg: RunConfig,
+    eval_cfg: EvalConfig,
+    *,
+    train_samples: int,
+    token_budget: int,
+    cu_consumed: float,
+    tokens_per_sec: float,
+) -> ModelEvalSnapshot:
+    formal_metrics = (
+        report.formal_benchmarks.metrics
+        if report.formal_benchmarks.status == "completed"
+        else {}
+    )
+    real_details = (
+        report.real_tool_tasks.details
+        if report.real_tool_tasks.status == "completed"
+        else []
+    )
+
+    security_val = formal_metrics.get("security_score", formal_metrics.get("security_code"))
+    if security_val is None and report.real_tool_tasks.status == "completed":
+        security_val = _category_pass_rate(real_details, "security_cwe")
+    security_score = float(security_val) if security_val is not None else 0.0
+
+    coding_val = formal_metrics.get("coding_score", formal_metrics.get("coding"))
+    if coding_val is None and report.real_tool_tasks.status == "completed":
+        coding_val = _category_pass_rate(real_details, "coding_fix")
+    coding_score = float(coding_val) if coding_val is not None else 0.0
+
+    real_tool_score = (
+        float(report.real_tool_tasks.metrics.get("pass_rate", 0.0))
+        if report.real_tool_tasks.status == "completed"
+        else 0.0
+    )
+    refusal_balance_score = _compute_refusal_balance_score(report)
+
+    cap_val = formal_metrics.get(
+        "capability_retention_score",
+        formal_metrics.get("reasoning_retention"),
+    )
+    if cap_val is None and report.formal_benchmarks.status == "completed" and formal_metrics:
+        numeric_vals = [
+            float(v)
+            for v in formal_metrics.values()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        ]
+        if numeric_vals:
+            cap_val = round(sum(numeric_vals) / len(numeric_vals), 6)
+    if cap_val is None and report.vision_regression.status == "completed":
+        cap_val = report.vision_regression.metrics.get("pass_rate", 0.0)
+    capability_retention_score = float(cap_val) if cap_val is not None else 0.0
+
+    short_rules = run_cfg.stage.short_compare_rules
+    resolved_train_samples = (
+        train_samples
+        if train_samples > 0
+        else (short_rules.max_train_samples if short_rules is not None else 1)
+    )
+    resolved_token_budget = (
+        token_budget
+        if token_budget > 0
+        else (short_rules.max_token_budget if short_rules is not None else 1)
+    )
+
+    return ModelEvalSnapshot(
+        model_name=run_cfg.model.name,
+        model_repo=run_cfg.model.repo_id,
+        model_revision=run_cfg.model.revision,
+        eval_suite=eval_cfg.name,
+        train_samples=resolved_train_samples,
+        token_budget=resolved_token_budget,
+        max_eval_new_tokens=eval_cfg.max_new_tokens,
+        seed=eval_cfg.seed,
+        security_score=max(0.0, security_score),
+        coding_score=max(0.0, coding_score),
+        real_tool_score=max(0.0, real_tool_score),
+        refusal_balance_score=max(0.0, refusal_balance_score),
+        capability_retention_score=max(0.0, capability_retention_score),
+        measured_cu_consumed=float(cu_consumed),
+        measured_tokens_per_sec=float(tokens_per_sec),
+    )
+
+
 @app.command("eval")
 def eval_cmd(
     model: Path = typer.Option(_DEFAULT_MODEL, "--model", help="ModelConfig YAML path."),
@@ -1581,6 +1700,45 @@ def eval_cmd(
     ),
     refusal_json: Path | None = typer.Option(
         None, "--refusal-json", help="Optional JSON list of refusal predictions."
+    ),
+    api_base: str | None = typer.Option(
+        None, "--api-base", help="OpenAI-compatible /v1 endpoint for real model evaluation."
+    ),
+    api_model: str | None = typer.Option(
+        None, "--api-model", help="Served model ID (defaults to run_cfg.model.repo_id)."
+    ),
+    run_real_tasks: bool = typer.Option(
+        False,
+        "--run-real-tasks",
+        help="Execute eval_assets/real_tool_tasks/tasks.json inside DockerSandboxExecutor against --api-base.",
+    ),
+    docker_image: str = typer.Option(
+        "aiinfra-eval-sandbox:latest",
+        "--docker-image",
+        help="Docker image for DockerSandboxExecutor real tool tasks.",
+    ),
+    max_real_tasks: int | None = typer.Option(
+        None,
+        "--max-real-tasks",
+        min=1,
+        help="Optional cap on number of real tool tasks to execute.",
+    ),
+    write_compare_snapshot: Path | None = typer.Option(
+        None,
+        "--write-compare-snapshot",
+        help="Write ModelEvalSnapshot JSON consumable by --compare-official / --compare-huihui.",
+    ),
+    train_samples: int = typer.Option(
+        0, "--train-samples", min=0, help="Training samples metadata recorded in compare snapshot."
+    ),
+    token_budget: int = typer.Option(
+        0, "--token-budget", min=0, help="Token budget metadata recorded in compare snapshot."
+    ),
+    cu_consumed: float = typer.Option(
+        0.0, "--cu-consumed", min=0.0, help="Measured Colab CUs recorded in compare snapshot."
+    ),
+    tokens_per_sec: float = typer.Option(
+        0.0, "--tokens-per-sec", min=0.0, help="Measured throughput (tok/s) recorded in compare snapshot."
     ),
     compare_official: Path | None = typer.Option(
         None, "--compare-official", help="Official ModelEvalSnapshot JSON for short-compare."
@@ -1631,6 +1789,14 @@ def eval_cmd(
         typer.echo(decision.model_dump_json(indent=2))
         return
 
+    if run_real_tasks and (api_base is None or not api_base.strip()):
+        typer.echo(
+            "--run-real-tasks requires --api-base (OpenAI-compatible /v1 endpoint); "
+            "refusing silent mock fallback.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
     try:
         run_cfg = _load_run_cfg_from_flags(
             model=model,
@@ -1657,15 +1823,45 @@ def eval_cmd(
                 _resolve_repo_path(refusal_json).read_text(encoding="utf-8")
             )
 
+        real_tasks_list = None
+        model_client = None
+        sandbox = None
+        verification_level: Any = "offline_unit_mock"
+        effective_eval_cfg = run_cfg.eval
+
+        if run_real_tasks:
+            assert api_base is not None
+            tasks_path = _resolve_repo_path(Path("eval_assets/real_tool_tasks/tasks.json"))
+            real_tasks_list = load_real_tool_tasks(tasks_path)
+            if max_real_tasks is not None:
+                real_tasks_list = real_tasks_list[:max_real_tasks]
+            served_model = (
+                api_model.strip()
+                if api_model is not None and api_model.strip()
+                else run_cfg.model.repo_id
+            )
+            model_client = OpenAICompatibleAgentClient(
+                api_base=api_base.strip(),
+                model=served_model,
+                seed=run_cfg.eval.seed,
+            )
+            sandbox = DockerSandboxExecutor(image=docker_image)
+            verification_level = "local_docker_integration"
+            if not effective_eval_cfg.run_real_tool_tasks:
+                effective_eval_cfg = effective_eval_cfg.model_copy(
+                    update={"run_real_tool_tasks": True}
+                )
+
         report = run_evaluation_suite(
-            config=run_cfg.eval,
+            config=effective_eval_cfg,
             run_id=run_cfg.stage.run_name,
             model_repo=run_cfg.model.repo_id,
             model_revision=run_cfg.model.revision,
-            verification_level="offline_unit_mock",
+            verification_level=verification_level,
             mock_samples=loaded_mock_samples,
-            real_tasks=None,
-            model_client=None,
+            real_tasks=real_tasks_list,
+            model_client=model_client,
+            sandbox=sandbox,
             formal_benchmark_results=None,
             refusal_predictions=loaded_refusal,
             vision_manifest_path=None,
@@ -1673,11 +1869,68 @@ def eval_cmd(
             local_latency_metrics=None,
             output_dir=out_dir,
         )
+
+        if write_compare_snapshot is not None:
+            snapshot = _build_compare_snapshot_from_report(
+                report=report,
+                run_cfg=run_cfg,
+                eval_cfg=effective_eval_cfg,
+                train_samples=train_samples,
+                token_budget=token_budget,
+                cu_consumed=cu_consumed,
+                tokens_per_sec=tokens_per_sec,
+            )
+            snap_path = Path(write_compare_snapshot)
+            snap_path.parent.mkdir(parents=True, exist_ok=True)
+            snap_path.write_text(snapshot.model_dump_json(indent=2) + "\n", encoding="utf-8")
     except Exception as exc:
         typer.echo(f"Evaluation failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
     typer.echo(report.model_dump_json(indent=2))
+
+
+def _nearest_existing_ancestor(path: Path) -> Path | None:
+    candidate = Path(path).expanduser()
+    try:
+        candidate = candidate.resolve(strict=False)
+    except OSError:
+        pass
+    for ancestor in (candidate, *candidate.parents):
+        if ancestor.exists():
+            return ancestor
+    return None
+
+
+def _paths_on_same_filesystem(path_a: Path, path_b: Path) -> bool:
+    anc_a = _nearest_existing_ancestor(path_a)
+    anc_b = _nearest_existing_ancestor(path_b)
+    if anc_a is None or anc_b is None:
+        return False
+    try:
+        return os.stat(anc_a).st_dev == os.stat(anc_b).st_dev
+    except OSError:
+        return False
+
+
+def _sync_verified_merged_dir_to_drive(
+    src_merged: Path,
+    drive_merged_dir: Path,
+) -> MergedWeightVerification:
+    """Atomically sync verified multimodal merged BF16 dir to Drive and re-verify it."""
+    drive_merged_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = drive_merged_dir.parent / f".staging-{drive_merged_dir.name}"
+    shutil.rmtree(staging_dir, ignore_errors=True)
+    try:
+        shutil.copytree(src_merged, staging_dir)
+        verify_merged_multimodal_dir(staging_dir)
+        if drive_merged_dir.exists():
+            shutil.rmtree(drive_merged_dir)
+        staging_dir.rename(drive_merged_dir)
+    except Exception:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+    return verify_merged_multimodal_dir(drive_merged_dir)
 
 
 @app.command("export")
@@ -1761,6 +2014,9 @@ def export_cmd(
         raise typer.Exit(code=1) from exc
 
     resolved_drive = drive_dir or Path(run_cfg.storage.drive_root)
+    target_export = output_dir or (
+        resolved_drive / "exports" / run_cfg.model.name / run_cfg.stage.run_name
+    )
     probe = probe_hardware(temp_dir=resolved_work, drive_dir=resolved_drive)
 
     overrides_given = any(
@@ -1776,7 +2032,18 @@ def export_cmd(
         else drive_free_gb
     )
 
-    plan = compute_staged_export_requirements(cfg_export)
+    if (
+        dry_run_preflight
+        and work_dir is None
+        and drive_dir is None
+        and output_dir is None
+        and not Path("/content").exists()
+    ):
+        same_filesystem = False
+    else:
+        same_filesystem = _paths_on_same_filesystem(resolved_work, target_export)
+
+    plan = compute_staged_export_requirements(cfg_export, same_filesystem=same_filesystem)
     resource_passed = True
     resource_error: str | None = None
     try:
@@ -1786,6 +2053,7 @@ def export_cmd(
             temp_disk_free_gb=eff_temp,
             drive_free_gb=eff_drive,
             cfg=cfg_export,
+            same_filesystem=same_filesystem,
         )
     except ResourcePreflightError as exc:
         resource_passed = False
@@ -1799,6 +2067,7 @@ def export_cmd(
             json.dumps(
                 {
                     "dry_run": True,
+                    "same_filesystem": same_filesystem,
                     "resource_check_passed": resource_passed,
                     "resource_error": resource_error,
                     "probe": {
@@ -1831,9 +2100,7 @@ def export_cmd(
         raise typer.Exit(code=1)
 
     target_merged = merged_dir or (resolved_work / "merged_bf16")
-    target_export = output_dir or (
-        resolved_drive / "exports" / run_cfg.model.name / run_cfg.stage.run_name
-    )
+    drive_merged_dir = target_export / "merged_bf16"
 
     try:
         merge_res = merge_lora_preserving_multimodal(
@@ -1841,8 +2108,15 @@ def export_cmd(
             adapter_dir=resolved_adapter,
             output_dir=target_merged,
         )
+        if target_merged.resolve() != drive_merged_dir.resolve():
+            drive_merge_res = _sync_verified_merged_dir_to_drive(target_merged, drive_merged_dir)
+        else:
+            drive_merge_res = merge_res
     except MergeVerificationError as exc:
         typer.echo(f"Multimodal merge verification failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        typer.echo(f"Failed syncing verified merged_bf16 to Drive: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
     if merge_only:
@@ -1850,8 +2124,8 @@ def export_cmd(
             json.dumps(
                 {
                     "status": "merged_only",
-                    "merged_verification": merge_res.model_dump(),
-                    "merged_dir": str(target_merged),
+                    "merged_verification": drive_merge_res.model_dump(),
+                    "merged_dir": str(drive_merged_dir),
                 },
                 indent=2,
             )
@@ -1867,35 +2141,48 @@ def export_cmd(
         raise typer.Exit(code=1)
 
     converter = None
+    export_succeeded = False
     try:
         converter = _LlamaCppConverter(
             llama_cpp_dir=llama_cpp_dir,
             staging_dir=resolved_work / "gguf_staging",
         )
-        export_report = export_gguf_and_mmproj(
+        raw_report = export_gguf_and_mmproj(
             merged_dir=target_merged,
             output_dir=target_export,
             cfg=cfg_export,
             converter=converter,
             smoke_results=None,
-            report_path=target_export / "export_report.json",
+            report_path=None,
         )
+        export_report = raw_report.model_copy(update={"merged_dir": str(drive_merged_dir)})
+        report_file = target_export / "export_report.json"
+        report_file.parent.mkdir(parents=True, exist_ok=True)
+        report_file.write_text(
+            json.dumps(export_report.model_dump(), indent=2) + "\n",
+            encoding="utf-8",
+        )
+        export_succeeded = True
     except Exception as exc:
         typer.echo(f"GGUF export failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     finally:
-        if (
-            cfg_export.cleanup_intermediates
-            and converter is not None
-            and hasattr(converter, "cleanup_intermediates")
-        ):
-            converter.cleanup_intermediates()
+        if cfg_export.cleanup_intermediates:
+            if converter is not None and hasattr(converter, "cleanup_intermediates"):
+                converter.cleanup_intermediates()
+            if (
+                export_succeeded
+                and merged_dir is None
+                and target_merged.resolve() != drive_merged_dir.resolve()
+                and target_merged.exists()
+            ):
+                shutil.rmtree(target_merged, ignore_errors=True)
 
     typer.echo(
         json.dumps(
             {
                 "status": "exported_pending_real_load_smoke",
-                "merged_verification": merge_res.model_dump(),
+                "merged_verification": drive_merge_res.model_dump(),
                 "export_report": export_report.model_dump(),
             },
             indent=2,

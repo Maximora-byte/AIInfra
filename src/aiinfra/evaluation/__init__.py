@@ -29,6 +29,7 @@ from aiinfra.evaluation.metrics import (
     evaluate_refusal_behavior,
     score_mock_tool_format,
 )
+from aiinfra.evaluation.model_client import OpenAICompatibleAgentClient
 from aiinfra.evaluation.runner import (
     EvalReport,
     EvalSectionResult,
@@ -59,6 +60,7 @@ __all__ = [
     "JudgeVerdict",
     "MOCK_FORMAT_DISCLAIMER",
     "ModelEvalSnapshot",
+    "OpenAICompatibleAgentClient",
     "RealToolTask",
     "SandboxCommandResult",
     "SandboxExecutionError",

@@ -20,6 +20,7 @@ from aiinfra.evaluation import (
     JudgeDisabledError,
     JudgeVerdict,
     ModelEvalSnapshot,
+    OpenAICompatibleAgentClient,
     RealToolTask,
     SandboxSecurityError,
     SelectionDecision,
@@ -878,3 +879,201 @@ def test_workspace_executor_blocks_conftest_writes_and_passes_noconftest(tmp_pat
     assert len(recorded_cmds) == 1
     assert "--noconftest" in recorded_cmds[0]
     assert recorded_cmds[0][-1] == "test_app.py"
+
+
+def test_openai_compatible_agent_client_multi_turn_local_http_server(tmp_path: Path) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    requests_seen: list[dict[str, Any]] = []
+    turn_counter = {"n": 0}
+    only_v1_mode = {"enabled": False}
+
+    class _MockOpenAIHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            del format, args
+
+        def do_POST(self) -> None:  # noqa: N802
+            if only_v1_mode["enabled"] and self.path != "/v1/chat/completions":
+                self.send_response(404)
+                self.end_headers()
+                return
+            if self.path not in ("/v1/chat/completions", "/chat/completions"):
+                self.send_response(404)
+                self.end_headers()
+                return
+
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            requests_seen.append(
+                {
+                    "path": self.path,
+                    "auth": self.headers.get("Authorization"),
+                    "body": body,
+                }
+            )
+            turn_counter["n"] += 1
+            step = turn_counter["n"]
+
+            if step == 1:
+                # Simulate vLLM/llama-server returning separate reasoning_content alongside XML tool_call.
+                resp = {
+                    "id": "chatcmpl-1",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "reasoning_content": "Inspect app.py first; ignore <tool_call> in thought.",
+                                "content": (
+                                    "<tool_call>\n"
+                                    "<function=read_file>\n"
+                                    "<parameter=path>\n"
+                                    "app.py\n"
+                                    "</parameter>\n"
+                                    "</function>\n"
+                                    "</tool_call>"
+                                ),
+                            },
+                        }
+                    ],
+                    "usage": {"completion_tokens": 27},
+                }
+            elif step == 2:
+                # Omit usage to verify word-count fallback and apply the fix.
+                resp = {
+                    "id": "chatcmpl-2",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": (
+                                    "<tool_call>\n"
+                                    "<function=apply_patch>\n"
+                                    "<parameter=path>\n"
+                                    "app.py\n"
+                                    "</parameter>\n"
+                                    "<parameter=old_text>\n"
+                                    "return a - b\n"
+                                    "</parameter>\n"
+                                    "<parameter=new_text>\n"
+                                    "return a + b\n"
+                                    "</parameter>\n"
+                                    "</function>\n"
+                                    "</tool_call>"
+                                ),
+                            },
+                        }
+                    ],
+                }
+            else:
+                resp = {
+                    "id": "chatcmpl-3",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": "<think>\nVerified.\n</think>\n\nFixed add() in app.py.",
+                            },
+                        }
+                    ],
+                    "usage": {"completion_tokens": 9},
+                }
+
+            encoded = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _MockOpenAIHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        task = RealToolTask(
+            task_id="http-client-fix",
+            category="coding_fix",
+            prompt="Fix add() in app.py.",
+            files={"app.py": "def add(a: int, b: int) -> int:\n    return a - b\n"},
+            verifier_test_file="test_app.py",
+            verifier_test_content=(
+                "from app import add\n\n"
+                "def test_add() -> None:\n"
+                "    assert add(2, 3) == 5\n"
+            ),
+        )
+
+        # 1. api_base with /v1 suffix + multi-turn XML loop + reasoning_content + usage fallback
+        client_v1 = OpenAICompatibleAgentClient(
+            api_base=f"http://127.0.0.1:{port}/v1",
+            model="Qwen/Qwen3.8-27B",
+            api_key="test-key-123",
+            timeout_seconds=10.0,
+            temperature=0.0,
+            seed=42,
+        )
+        with WorkspaceToolExecutor.from_task(
+            task,
+            workspace_dir=tmp_path / "ws_http",
+            test_runner=_trusted_local_pytest_runner,
+        ) as executor:
+            result = run_agent_task(
+                task=task,
+                model_client=client_v1,
+                tool_executor=executor,
+                budget=AgentBudget(max_turns=6, max_seconds=15.0, max_tokens=2048),
+            )
+
+        assert result.passed is True
+        assert result.terminated_reason == "final_answer"
+        assert result.turns_used == 3
+        assert "<think>" in result.turns[0].assistant_raw
+        assert "Inspect app.py first" in result.turns[0].assistant_raw
+        assert result.turns[0].parsed_calls[0]["name"] == "read_file"
+        assert result.turns[1].parsed_calls[0]["name"] == "apply_patch"
+        # Turn 1 used usage.completion_tokens=27, Turn 2 fell back to word count (>0), Turn 3 used 9.
+        assert result.tokens_used > 27 + 9
+        assert all(req["path"] == "/v1/chat/completions" for req in requests_seen)
+        assert requests_seen[0]["auth"] == "Bearer test-key-123"
+        assert requests_seen[0]["body"]["model"] == "Qwen/Qwen3.8-27B"
+        assert requests_seen[0]["body"]["seed"] == 42
+
+        # 2. Bare host:port without /v1 works both against /chat/completions and vLLM-style /v1-only 404 fallback
+        requests_seen.clear()
+        turn_counter["n"] = 2
+        client_root = OpenAICompatibleAgentClient(
+            api_base=f"http://127.0.0.1:{port}",
+            model="local-qwen38",
+        )
+        text_root, tok_root = client_root.generate([{"role": "user", "content": "hi"}], max_new_tokens=64)
+        assert "Fixed add()" in text_root
+        assert tok_root == 9
+        assert requests_seen[-1]["path"] == "/chat/completions"
+
+        requests_seen.clear()
+        only_v1_mode["enabled"] = True
+        turn_counter["n"] = 2
+        text_fallback, tok_fallback = client_root.generate([{"role": "user", "content": "hi"}], max_new_tokens=64)
+        assert "Fixed add()" in text_fallback
+        assert tok_fallback == 9
+        assert requests_seen[-1]["path"] == "/v1/chat/completions"
+
+        # 3. Existing <think> in content is preserved without double-wrapping even if reasoning_content is present
+        turn_counter["n"] = 2
+        text_no_dup, _ = client_v1.generate([{"role": "user", "content": "hi"}], max_new_tokens=64)
+        assert text_no_dup.count("<think>") == 1
+
+        # 4. 404 on explicit /v1 path fails fast without fallback loop
+        with pytest.raises(RuntimeError, match="HTTP 404"):
+            OpenAICompatibleAgentClient(
+                api_base=f"http://127.0.0.1:{port}/badpath",
+                model="local-qwen38",
+            ).generate([{"role": "user", "content": "hi"}], max_new_tokens=32)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

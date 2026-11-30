@@ -695,3 +695,50 @@ def test_vision_smoke_records_clean_failure_on_non_string_runner_output() -> Non
         case["passed"] is False and "non-str" in case["error"].lower()
         for case in smoke.details["vision"]["cases"]
     )
+
+
+def test_staged_resource_preflight_same_filesystem_increases_peak_and_enforces_combined_disk() -> None:
+    cfg_cleanup = load_yaml_model(EXPORT_YAML, ExportConfig)
+    cfg_no_cleanup = cfg_cleanup.model_copy(update={"cleanup_intermediates": False})
+
+    sep_cleanup = compute_staged_export_requirements(cfg_cleanup, same_filesystem=False)
+    same_cleanup = compute_staged_export_requirements(cfg_cleanup, same_filesystem=True)
+    assert sep_cleanup.peak_temp_disk_gb == pytest.approx(120.0)
+    assert same_cleanup.peak_temp_disk_gb > sep_cleanup.peak_temp_disk_gb
+    assert same_cleanup.peak_temp_disk_gb == pytest.approx(206.0)
+
+    sep_no_cleanup = compute_staged_export_requirements(cfg_no_cleanup, same_filesystem=False)
+    same_no_cleanup = compute_staged_export_requirements(cfg_no_cleanup, same_filesystem=True)
+    assert sep_no_cleanup.peak_temp_disk_gb == pytest.approx(206.0)
+    assert same_no_cleanup.peak_temp_disk_gb > sep_no_cleanup.peak_temp_disk_gb
+    assert same_no_cleanup.peak_temp_disk_gb == pytest.approx(260.0)
+
+    # 150 GB passes when temp and Drive are separate filesystems (120 + 88),
+    # but MUST fail when temp and Drive share one filesystem (206 > 150)!
+    check_export_resources(
+        host_ram_gb=128.0,
+        gpu_vram_gb=96.0,
+        temp_disk_free_gb=150.0,
+        drive_free_gb=150.0,
+        cfg=cfg_cleanup,
+        same_filesystem=False,
+    )
+    with pytest.raises(ResourcePreflightError, match=r"(?i)temp.?disk|same.?filesystem"):
+        check_export_resources(
+            host_ram_gb=128.0,
+            gpu_vram_gb=96.0,
+            temp_disk_free_gb=150.0,
+            drive_free_gb=150.0,
+            cfg=cfg_cleanup,
+            same_filesystem=True,
+        )
+
+    passed_same = check_export_resources(
+        host_ram_gb=128.0,
+        gpu_vram_gb=96.0,
+        temp_disk_free_gb=220.0,
+        drive_free_gb=220.0,
+        cfg=cfg_cleanup,
+        same_filesystem=True,
+    )
+    assert passed_same.peak_temp_disk_gb == pytest.approx(206.0)

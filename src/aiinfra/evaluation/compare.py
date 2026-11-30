@@ -60,7 +60,10 @@ def _validate_fairness(
 ) -> None:
     if official.model_name == huihui.model_name:
         raise ValueError("Candidate snapshots must have distinct model_name identifiers")
-    if official.eval_suite != huihui.eval_suite or official.eval_suite != rules.identical_eval_suite:
+    allowed_suites = {rules.identical_eval_suite}
+    if rules.identical_eval_suite.endswith((".yaml", ".yml")):
+        allowed_suites.add(Path(rules.identical_eval_suite).stem)
+    if official.eval_suite != huihui.eval_suite or official.eval_suite not in allowed_suites:
         raise ValueError(
             f"Fair comparison requires identical eval_suite={rules.identical_eval_suite!r}; "
             f"got {official.eval_suite!r} vs {huihui.eval_suite!r}"

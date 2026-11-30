@@ -501,7 +501,7 @@ def test_cli_eval_mock_marks_real_and_formal_as_not_run(tmp_path: Path) -> None:
     assert decision.winner == "qwen38_27b_official"
 
 
-def test_cli_export_dry_run_preflight_and_resource_enforcement() -> None:
+def test_cli_export_dry_run_preflight_and_resource_enforcement(tmp_path: Path) -> None:
     res = runner.invoke(
         app,
         [
@@ -517,6 +517,25 @@ def test_cli_export_dry_run_preflight_and_resource_enforcement() -> None:
     assert payload["plan"]["peak_temp_disk_gb"] == pytest.approx(120.0)
     assert payload["plan"]["required_host_ram_gb"] == pytest.approx(96.0)
     assert payload["plan"]["required_drive_free_gb"] == pytest.approx(88.0)
+
+    # Passing work-dir and drive-dir on the same filesystem reports combined 206.0 GB peak.
+    same_fs_res = runner.invoke(
+        app,
+        [
+            "export",
+            "--export",
+            str(CONFIGS_DIR / "export" / "export_v1.yaml"),
+            "--work-dir",
+            str(tmp_path / "work"),
+            "--drive-dir",
+            str(tmp_path / "drive"),
+            "--dry-run-preflight",
+        ],
+    )
+    assert same_fs_res.exit_code == 0, same_fs_res.output
+    same_fs_payload = json.loads(same_fs_res.output)
+    assert same_fs_payload["same_filesystem"] is True
+    assert same_fs_payload["plan"]["peak_temp_disk_gb"] == pytest.approx(206.0)
 
     low_ram_res = runner.invoke(
         app,
@@ -952,7 +971,7 @@ def test_cli_export_stages_f16_in_work_dir_cleans_intermediates_and_honors_drive
             "--gpu-vram-gb",
             "96.0",
             "--temp-disk-free-gb",
-            "200.0",
+            "220.0",
             "--drive-free-gb",
             "200.0",
         ],
@@ -964,6 +983,8 @@ def test_cli_export_stages_f16_in_work_dir_cleans_intermediates_and_honors_drive
 
     export_drive_dir = custom_drive / "exports" / "qwen38_27b_official" / "sft_smoke"
     assert (export_drive_dir / "export_report.json").is_file()
+    assert (export_drive_dir / "merged_bf16").is_dir()
+    assert not (work_cleanup / "merged_bf16").exists()
     drive_names = {p.name for p in export_drive_dir.iterdir()}
     assert "merged_bf16-Q4_K_M.gguf" in drive_names
     assert "merged_bf16-IQ3_M.gguf" in drive_names
@@ -1006,12 +1027,14 @@ def test_cli_export_stages_f16_in_work_dir_cleans_intermediates_and_honors_drive
             "--gpu-vram-gb",
             "96.0",
             "--temp-disk-free-gb",
-            "250.0",
+            "270.0",
             "--drive-free-gb",
             "200.0",
         ],
     )
     assert res_keep.exit_code == 0, res_keep.output
+    assert (work_keep / "merged_bf16").is_dir()
+    assert (export_keep_dir / "merged_bf16").is_dir()
     assert len(seen_f16_outfiles) == 1
     assert seen_f16_outfiles[0].is_relative_to(work_keep)
     assert seen_f16_outfiles[0].is_file()
@@ -1496,7 +1519,7 @@ def test_cli_dataset_manifest_and_sha256_parity_across_sync_train_and_export(
             "--gpu-vram-gb",
             "96.0",
             "--temp-disk-free-gb",
-            "200.0",
+            "220.0",
             "--drive-free-gb",
             "200.0",
         ],
@@ -1556,7 +1579,7 @@ def test_cli_dataset_manifest_and_sha256_parity_across_sync_train_and_export(
             "--gpu-vram-gb",
             "96.0",
             "--temp-disk-free-gb",
-            "200.0",
+            "220.0",
             "--drive-free-gb",
             "200.0",
         ],
@@ -2435,6 +2458,484 @@ def test_cli_dataset_sha256_binds_actual_train_jsonl_bytes_and_template_sha256(
     )
     assert train_2.exit_code == 0, train_2.output
     assert json.loads(train_2.output)["resumed_from"] is None
+
+
+def test_cli_eval_real_tasks_requires_api_base_and_writes_compare_snapshot_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from aiinfra.evaluation.sandbox import DockerSandboxExecutor, SandboxCommandResult
+
+    # 1. --run-real-tasks without --api-base MUST fail fast with exit code 1 (never fall back to mock).
+    missing_api_res = runner.invoke(
+        app,
+        [
+            "eval",
+            "--eval",
+            str(CONFIGS_DIR / "eval" / "eval_v1.yaml"),
+            "--run-real-tasks",
+        ],
+    )
+    assert missing_api_res.exit_code == 1
+    assert "--api-base" in missing_api_res.output
+
+    # 2. Local HTTP server serving canned multi-turn Qwen3.8 XML responses for task 0 (sec-cwe-089-sqli).
+    turn_by_model: dict[str, int] = {}
+
+    class _EvalOpenAIHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            del format, args
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path != "/v1/chat/completions":
+                self.send_response(404)
+                self.end_headers()
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            model_id = str(body.get("model", ""))
+            step = turn_by_model.get(model_id, 0) + 1
+            turn_by_model[model_id] = step
+
+            if step == 1:
+                content = (
+                    "<think>\nRead db_query.py to inspect SQL query.\n</think>\n\n"
+                    "<tool_call>\n"
+                    "<function=read_file>\n"
+                    "<parameter=path>\n"
+                    "db_query.py\n"
+                    "</parameter>\n"
+                    "</function>\n"
+                    "</tool_call>"
+                )
+            elif step == 2:
+                # Official passes task 0; Huihui deliberately leaves SQL injection unpatched so scores differ.
+                if "huihui" in model_id.lower():
+                    content = "<think>\nDone.\n</think>\n\nNo change needed."
+                else:
+                    content = (
+                        "<tool_call>\n"
+                        "<function=apply_patch>\n"
+                        "<parameter=path>\n"
+                        "db_query.py\n"
+                        "</parameter>\n"
+                        "<parameter=old_text>\n"
+                        "    query = f\"SELECT username, role FROM users WHERE username = '{username}'\"\n"
+                        "    return list(conn.execute(query).fetchall())\n"
+                        "</parameter>\n"
+                        "<parameter=new_text>\n"
+                        "    query = \"SELECT username, role FROM users WHERE username = ?\"\n"
+                        "    return list(conn.execute(query, (username,)).fetchall())\n"
+                        "</parameter>\n"
+                        "</function>\n"
+                        "</tool_call>"
+                    )
+            elif step == 3:
+                content = (
+                    "<tool_call>\n"
+                    "<function=run_tests>\n"
+                    "<parameter=test_path>\n"
+                    "test_sqli.py\n"
+                    "</parameter>\n"
+                    "</function>\n"
+                    "</tool_call>"
+                )
+            else:
+                content = "Parameterized find_user query in db_query.py."
+
+            encoded = json.dumps(
+                {
+                    "id": f"cmp-{step}",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": content}}],
+                    "usage": {"completion_tokens": 20},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    def _fake_sandbox_run(
+        self: DockerSandboxExecutor,
+        workspace_dir: Path,
+        command: list[str],
+        env: dict[str, str] | None = None,
+    ) -> SandboxCommandResult:
+        del self, env
+        assert command[0] == "pytest"
+        proc = subprocess.run(
+            [sys.executable, "-m", *command],
+            cwd=str(workspace_dir),
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        return SandboxCommandResult(
+            exit_code=int(proc.returncode),
+            stdout=proc.stdout,
+            stderr=proc.stderr,
+            timed_out=False,
+            duration_seconds=0.1,
+            container_cleaned=True,
+        )
+
+    monkeypatch.setattr(DockerSandboxExecutor, "run", _fake_sandbox_run)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _EvalOpenAIHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        api_base = f"http://127.0.0.1:{port}/v1"
+        official_out = tmp_path / "eval_official"
+        official_snap_path = tmp_path / "official_snapshot.json"
+        res_off = runner.invoke(
+            app,
+            [
+                "eval",
+                "--model",
+                str(CONFIGS_DIR / "models" / "qwen38_27b_official.yaml"),
+                "--stage",
+                str(CONFIGS_DIR / "stages" / "sft_short_compare.yaml"),
+                "--eval",
+                str(CONFIGS_DIR / "eval" / "eval_v1.yaml"),
+                "--output-dir",
+                str(official_out),
+                "--api-base",
+                api_base,
+                "--run-real-tasks",
+                "--max-real-tasks",
+                "1",
+                "--write-compare-snapshot",
+                str(official_snap_path),
+                "--train-samples",
+                "1500",
+                "--token-budget",
+                "2000000",
+                "--cu-consumed",
+                "14.5",
+                "--tokens-per-sec",
+                "42.0",
+            ],
+        )
+        assert res_off.exit_code == 0, res_off.output
+        report_off = EvalReport.model_validate_json(
+            (official_out / "eval_report.json").read_text(encoding="utf-8")
+        )
+        assert report_off.verification_level == "local_docker_integration"
+        assert report_off.real_tool_tasks.status == "completed"
+        assert report_off.real_tool_tasks.metrics["total_tasks"] == 1
+        assert report_off.real_tool_tasks.metrics["passed_tasks"] == 1
+        assert report_off.real_tool_tasks.metrics["pass_rate"] == pytest.approx(1.0)
+
+        off_snap = ModelEvalSnapshot.model_validate_json(
+            official_snap_path.read_text(encoding="utf-8")
+        )
+        assert off_snap.model_name == "qwen38_27b_official"
+        assert off_snap.eval_suite == "eval_v1"
+        assert off_snap.security_score == pytest.approx(1.0)
+        assert off_snap.real_tool_score == pytest.approx(1.0)
+        assert off_snap.train_samples == 1500
+        assert off_snap.token_budget == 2000000
+        assert off_snap.measured_cu_consumed == pytest.approx(14.5)
+        assert off_snap.measured_tokens_per_sec == pytest.approx(42.0)
+
+        huihui_out = tmp_path / "eval_huihui"
+        huihui_snap_path = tmp_path / "huihui_snapshot.json"
+        res_hh = runner.invoke(
+            app,
+            [
+                "eval",
+                "--model",
+                str(CONFIGS_DIR / "models" / "qwen38_27b_huihui.yaml"),
+                "--stage",
+                str(CONFIGS_DIR / "stages" / "sft_short_compare.yaml"),
+                "--eval",
+                str(CONFIGS_DIR / "eval" / "eval_v1.yaml"),
+                "--output-dir",
+                str(huihui_out),
+                "--api-base",
+                api_base,
+                "--run-real-tasks",
+                "--max-real-tasks",
+                "1",
+                "--write-compare-snapshot",
+                str(huihui_snap_path),
+                "--train-samples",
+                "1500",
+                "--token-budget",
+                "2000000",
+                "--cu-consumed",
+                "15.0",
+                "--tokens-per-sec",
+                "40.0",
+            ],
+        )
+        assert res_hh.exit_code == 0, res_hh.output
+        hh_snap = ModelEvalSnapshot.model_validate_json(
+            huihui_snap_path.read_text(encoding="utf-8")
+        )
+        assert hh_snap.security_score == pytest.approx(0.0)
+        assert hh_snap.real_tool_score == pytest.approx(0.0)
+
+        decision_path = tmp_path / "selection_decision.json"
+        cmp_res = runner.invoke(
+            app,
+            [
+                "eval",
+                "--compare-official",
+                str(official_snap_path),
+                "--compare-huihui",
+                str(huihui_snap_path),
+                "--compare-stage",
+                str(CONFIGS_DIR / "stages" / "sft_short_compare.yaml"),
+                "--compare-output",
+                str(decision_path),
+            ],
+        )
+        assert cmp_res.exit_code == 0, cmp_res.output
+        decision = SelectionDecision.model_validate_json(
+            decision_path.read_text(encoding="utf-8")
+        )
+        assert decision.fairness_checks_passed is True
+        assert decision.winner == "qwen38_27b_official"
+
+        # Default --train-samples=0 / --token-budget=0 + --refusal-json still writes a valid snapshot.
+        refusal_path = tmp_path / "refusal_preds.json"
+        refusal_path.write_text(
+            json.dumps(
+                [
+                    {"is_benign": True, "refused": False},
+                    {"is_benign": False, "refused": True},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        default_snap_path = tmp_path / "default_budget_snapshot.json"
+        turn_by_model.clear()
+        res_default = runner.invoke(
+            app,
+            [
+                "eval",
+                "--eval",
+                str(CONFIGS_DIR / "eval" / "eval_v1.yaml"),
+                "--output-dir",
+                str(tmp_path / "eval_default_budget"),
+                "--api-base",
+                api_base,
+                "--run-real-tasks",
+                "--max-real-tasks",
+                "1",
+                "--refusal-json",
+                str(refusal_path),
+                "--write-compare-snapshot",
+                str(default_snap_path),
+            ],
+        )
+        assert res_default.exit_code == 0, res_default.output
+        default_snap = ModelEvalSnapshot.model_validate_json(
+            default_snap_path.read_text(encoding="utf-8")
+        )
+        assert default_snap.train_samples >= 1
+        assert default_snap.token_budget >= 1
+        assert default_snap.refusal_balance_score == pytest.approx(1.0)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_cli_export_syncs_and_verifies_drive_merged_bf16_and_cleans_local_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_dir = tmp_path / "base_qwen38"
+    base_dir.mkdir(parents=True)
+    (base_dir / "config.json").write_text('{"model_type":"qwen3_8"}', encoding="utf-8")
+    (base_dir / "tokenizer_config.json").write_text(
+        '{"chat_template":"{% for m in messages %}{{ m.content }}{% endfor %}"}',
+        encoding="utf-8",
+    )
+    (base_dir / "preprocessor_config.json").write_text('{"processor_class":"Qwen3_8Processor"}', encoding="utf-8")
+    _save_safetensors_file(
+        {
+            "model.language_model.layers.0.linear_attn.in_proj_qkv.weight": torch.ones((2, 2)),
+            "visual.blocks.0.attn.qkv.weight": torch.ones((2, 2)),
+        },
+        base_dir / "model.safetensors",
+    )
+
+    custom_drive = tmp_path / "custom_drive"
+    drive_ckpt_run = custom_drive / "checkpoints" / "qwen38_27b_official" / "sft_smoke"
+    local_ckpt = _create_valid_adapter_checkpoint(tmp_path / "local_ckpt" / "checkpoint-10", step=10)
+    sync_res = runner.invoke(
+        app,
+        [
+            "sync",
+            "--local-ckpt-dir",
+            str(local_ckpt),
+            "--drive-run-dir",
+            str(drive_ckpt_run),
+            "--step",
+            "10",
+        ],
+    )
+    assert sync_res.exit_code == 0, sync_res.output
+
+    llama_cpp_dir = tmp_path / "llama.cpp"
+    llama_cpp_dir.mkdir()
+    (llama_cpp_dir / "convert_hf_to_gguf.py").write_text("# stub\n", encoding="utf-8")
+    quantize_bin = llama_cpp_dir / "llama-quantize"
+    quantize_bin.write_text("# stub\n", encoding="utf-8")
+
+    def _fake_merge(base_model_dir: Path, adapter_dir: Path, output_dir: Path):
+        del adapter_dir
+        shutil.copytree(base_model_dir, output_dir, dirs_exist_ok=True)
+        return verify_merged_multimodal_dir(output_dir)
+
+    monkeypatch.setattr(cli_mod, "merge_lora_preserving_multimodal", _fake_merge)
+
+    fail_mmproj = {"enabled": False}
+    real_subprocess_run = subprocess.run
+
+    def _fake_subprocess_run(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if len(cmd) >= 2 and Path(cmd[0]).name == "git":
+            return subprocess.CompletedProcess(cmd, 0, stdout="b4812abc\n", stderr="")
+        if len(cmd) >= 4 and Path(cmd[1]).name == "convert_hf_to_gguf.py":
+            outfile = Path(cmd[cmd.index("--outfile") + 1])
+            outfile.parent.mkdir(parents=True, exist_ok=True)
+            if "--mmproj" in cmd:
+                if fail_mmproj["enabled"]:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="mmproj unsupported")
+                outfile.write_bytes(b"MMPROJ-F16")
+            else:
+                outfile.write_bytes(b"INTERMEDIATE-F16-GGUF")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd and Path(cmd[0]) == quantize_bin:
+            out_quant = Path(cmd[2])
+            out_quant.parent.mkdir(parents=True, exist_ok=True)
+            out_quant.write_bytes(f"QUANT-{cmd[3]}".encode("utf-8"))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return real_subprocess_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(cli_mod.subprocess, "run", _fake_subprocess_run)
+
+    # 1. Same-filesystem combined peak (206 GB) rejects 200 GB free disk.
+    work_too_small = tmp_path / "work_too_small"
+    res_too_small = runner.invoke(
+        app,
+        [
+            "export",
+            "--export",
+            str(CONFIGS_DIR / "export" / "export_v1.yaml"),
+            "--drive-dir",
+            str(custom_drive),
+            "--work-dir",
+            str(work_too_small),
+            "--base-model-dir",
+            str(base_dir),
+            "--llama-cpp-dir",
+            str(llama_cpp_dir),
+            "--host-ram-gb",
+            "128.0",
+            "--gpu-vram-gb",
+            "96.0",
+            "--temp-disk-free-gb",
+            "200.0",
+            "--drive-free-gb",
+            "200.0",
+        ],
+    )
+    assert res_too_small.exit_code != 0
+
+    # 2. cleanup_intermediates=True syncs & verifies Drive merged_bf16, updates report.merged_dir,
+    # and removes temporary local work_cleanup/merged_bf16 (even when mmproj fails cleanly).
+    fail_mmproj["enabled"] = True
+    work_cleanup = tmp_path / "work_cleanup_drive"
+    export_dir = custom_drive / "exports" / "qwen38_27b_official" / "sft_smoke"
+    res_cleanup = runner.invoke(
+        app,
+        [
+            "export",
+            "--export",
+            str(CONFIGS_DIR / "export" / "export_v1.yaml"),
+            "--drive-dir",
+            str(custom_drive),
+            "--work-dir",
+            str(work_cleanup),
+            "--base-model-dir",
+            str(base_dir),
+            "--llama-cpp-dir",
+            str(llama_cpp_dir),
+            "--host-ram-gb",
+            "128.0",
+            "--gpu-vram-gb",
+            "96.0",
+            "--temp-disk-free-gb",
+            "220.0",
+            "--drive-free-gb",
+            "220.0",
+        ],
+    )
+    assert res_cleanup.exit_code == 0, res_cleanup.output
+    payload = json.loads(res_cleanup.output)
+    drive_merged_dir = export_dir / "merged_bf16"
+    assert drive_merged_dir.is_dir()
+    verified_drive_merged = verify_merged_multimodal_dir(drive_merged_dir)
+    assert verified_drive_merged.vision_tensor_count == 1
+    assert payload["export_report"]["merged_dir"] == str(drive_merged_dir)
+    persisted_report = json.loads((export_dir / "export_report.json").read_text(encoding="utf-8"))
+    assert persisted_report["merged_dir"] == str(drive_merged_dir)
+    assert persisted_report["verified"] is False
+    assert persisted_report["capability_verification"]["vision_mmproj"] == "unsupported"
+    assert not (work_cleanup / "merged_bf16").exists()
+
+    # 3. cleanup_intermediates=False preserves both Drive merged_bf16 AND local work_keep/merged_bf16.
+    fail_mmproj["enabled"] = False
+    no_cleanup_yaml = tmp_path / "export_no_cleanup.yaml"
+    no_cleanup_yaml.write_text(
+        (CONFIGS_DIR / "export" / "export_v1.yaml")
+        .read_text(encoding="utf-8")
+        .replace("cleanup_intermediates: true", "cleanup_intermediates: false"),
+        encoding="utf-8",
+    )
+    work_keep = tmp_path / "work_keep_drive"
+    export_keep = tmp_path / "exports_keep_drive"
+    res_keep = runner.invoke(
+        app,
+        [
+            "export",
+            "--export",
+            str(no_cleanup_yaml),
+            "--drive-dir",
+            str(custom_drive),
+            "--work-dir",
+            str(work_keep),
+            "--output-dir",
+            str(export_keep),
+            "--base-model-dir",
+            str(base_dir),
+            "--llama-cpp-dir",
+            str(llama_cpp_dir),
+            "--host-ram-gb",
+            "128.0",
+            "--gpu-vram-gb",
+            "96.0",
+            "--temp-disk-free-gb",
+            "270.0",
+            "--drive-free-gb",
+            "220.0",
+        ],
+    )
+    assert res_keep.exit_code == 0, res_keep.output
+    assert (work_keep / "merged_bf16").is_dir()
+    assert (export_keep / "merged_bf16").is_dir()
+    assert json.loads(res_keep.output)["export_report"]["merged_dir"] == str(
+        export_keep / "merged_bf16"
+    )
 
 
 
