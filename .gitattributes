@@ -1,0 +1,15 @@
+# Enforce LF line endings across Windows, WSL2, and Colab Linux so deterministic
+# SHA256 and byte-exact notebook drift checks behave identically after git checkout.
+*.py text eol=lf
+*.ipynb text eol=lf
+*.json text eol=lf
+*.jsonl text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.sh text eol=lf
+*.log text eol=lf
+Dockerfile text eol=lf
+uv.lock text eol=lf
+*.png binary
