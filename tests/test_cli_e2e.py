@@ -2483,6 +2483,7 @@ def test_cli_eval_real_tasks_requires_api_base_and_writes_compare_snapshot_end_t
 
     # 2. Local HTTP server serving canned multi-turn Qwen3.8 XML responses for task 0 (sec-cwe-089-sqli).
     turn_by_model: dict[str, int] = {}
+    seen_max_tokens: list[int] = []
 
     class _EvalOpenAIHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -2495,6 +2496,7 @@ def test_cli_eval_real_tasks_requires_api_base_and_writes_compare_snapshot_end_t
                 return
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
+            seen_max_tokens.append(int(body["max_tokens"]))
             model_id = str(body.get("model", ""))
             step = turn_by_model.get(model_id, 0) + 1
             turn_by_model[model_id] = step
@@ -2743,6 +2745,7 @@ def test_cli_eval_real_tasks_requires_api_base_and_writes_compare_snapshot_end_t
         assert default_snap.train_samples >= 1
         assert default_snap.token_budget >= 1
         assert default_snap.refusal_balance_score == pytest.approx(1.0)
+        assert seen_max_tokens and all(tok == 1024 for tok in seen_max_tokens)
     finally:
         server.shutdown()
         server.server_close()

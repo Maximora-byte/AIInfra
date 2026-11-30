@@ -558,7 +558,7 @@ def test_generated_notebook_matches_committed_notebook_and_calls_aiinfra_cli(
     assert dry_cmds[0][3] == "restore"
     assert dry_cmds[1][:4] == [sys.executable, "-m", "aiinfra.cli", "export"]
     assert "--export-config" in dry_cmds[1]
-    assert "--work-dir" in dry_cmds[1]
+    assert "--work-dir" not in dry_cmds[1]
     assert "--drive-dir" in dry_cmds[1]
     assert "--dry-run-preflight" in dry_cmds[1]
     assert "--base-model-dir" not in dry_cmds[1]
@@ -567,6 +567,7 @@ def test_generated_notebook_matches_committed_notebook_and_calls_aiinfra_cli(
     empty_base_cmds = _run_cell5({"ACTION": "export", "EXPORT_DRY_RUN": False, "BASE_MODEL_DIR": ""})
     assert "--dry-run-preflight" in empty_base_cmds[1]
     assert "--base-model-dir" not in empty_base_cmds[1]
+    assert "--work-dir" not in empty_base_cmds[1]
 
     # Non-dry-run export with BASE_MODEL_DIR + LLAMA_CPP_DIR
     real_export_cmds = _run_cell5(
@@ -578,6 +579,7 @@ def test_generated_notebook_matches_committed_notebook_and_calls_aiinfra_cli(
         }
     )
     assert "--dry-run-preflight" not in real_export_cmds[1]
+    assert "--work-dir" not in real_export_cmds[1]
     assert "--base-model-dir" in real_export_cmds[1]
     assert "/content/base_27b" in real_export_cmds[1]
     assert "--llama-cpp-dir" in real_export_cmds[1]
@@ -590,6 +592,77 @@ def test_generated_notebook_matches_committed_notebook_and_calls_aiinfra_cli(
     # Unknown ACTION raises ValueError before calling restore
     with pytest.raises(ValueError, match="Unsupported ACTION: invalid_action"):
         _run_cell5({"ACTION": "invalid_action"})
+
+
+def test_colab_notebook_cell5_wires_drive_data_dir_across_commands_and_omits_export_workdir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    nb_dict = build_colab_notebook_dict()
+    cell5_src = "".join(nb_dict["cells"][5]["source"])
+    drive_root = tmp_path / "drive_root"
+    expected_data_dir = (
+        drive_root / "datasets" / "qwen38_27b_official" / "sft_short_compare" / "sft_smoke"
+    )
+
+    def _run_cell5_with_drive(action: str, *, extra: dict[str, object] | None = None) -> list[list[str]]:
+        recorded: list[list[str]] = []
+
+        def _fake_subprocess_run(cmd: list[str], *, check: bool = False) -> SimpleNamespace:
+            assert check is True
+            recorded.append(list(cmd))
+            if len(cmd) >= 4 and cmd[3] == "prepare-data":
+                out_dir = Path(cmd[cmd.index("--output-dir") + 1])
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "train.jsonl").write_text('{"sample_id":"s1"}\n', encoding="utf-8")
+            return SimpleNamespace(returncode=0)
+
+        monkeypatch.setattr(subprocess, "run", _fake_subprocess_run)
+        ns: dict[str, object] = {
+            "MODEL_CONFIG": "configs/models/qwen38_27b_official.yaml",
+            "HARDWARE_CONFIG": "configs/hardware/g4_96gb_bf16.yaml",
+            "STORAGE_CONFIG": "configs/storage/drive_primary.yaml",
+            "DATA_CONFIG": "configs/data/sft_short_compare.yaml",
+            "STAGE_CONFIG": "configs/stages/sft_smoke.yaml",
+            "WORK_DIR": "/content/work",
+            "DRIVE_ROOT": str(drive_root),
+            "EXPORT_CONFIG": "configs/export/export_v1.yaml",
+            "BASE_MODEL_DIR": "/content/base_27b",
+            "LLAMA_CPP_DIR": "/content/llama.cpp",
+            "EXPORT_DRY_RUN": False,
+            "ACTION": action,
+        }
+        if extra:
+            ns.update(extra)
+        exec(compile(cell5_src, "cell5", "exec"), ns)
+        return recorded
+
+    def _data_dir_arg(cmd: list[str]) -> str:
+        assert "--data-dir" in cmd, f"Missing --data-dir in {cmd}"
+        return cmd[cmd.index("--data-dir") + 1]
+
+    # 1. Fresh train prepares data into drive_data_dir and passes --data-dir to restore, train, and sync.
+    assert not (expected_data_dir / "train.jsonl").exists()
+    fresh_cmds = _run_cell5_with_drive("train")
+    assert [c[3] for c in fresh_cmds] == ["prepare-data", "restore", "train", "sync"]
+    assert fresh_cmds[0][fresh_cmds[0].index("--output-dir") + 1] == str(expected_data_dir)
+    for cmd in fresh_cmds[1:]:
+        assert _data_dir_arg(cmd) == str(expected_data_dir)
+
+    # 2. Resumed train reuses existing drive_data_dir/train.jsonl without re-running prepare-data.
+    assert (expected_data_dir / "train.jsonl").is_file()
+    resumed_cmds = _run_cell5_with_drive("train")
+    assert [c[3] for c in resumed_cmds] == ["restore", "train", "sync"]
+    for cmd in resumed_cmds:
+        assert _data_dir_arg(cmd) == str(expected_data_dir)
+
+    # 3. Export passes --data-dir to restore & export, never runs prepare-data, and never overrides --work-dir.
+    export_cmds = _run_cell5_with_drive("export")
+    assert [c[3] for c in export_cmds] == ["restore", "export"]
+    for cmd in export_cmds:
+        assert _data_dir_arg(cmd) == str(expected_data_dir)
+    assert "--work-dir" not in export_cmds[1]
+    assert export_cmds[1][export_cmds[1].index("--drive-dir") + 1] == str(drive_root)
 
 
 def test_real_sft_checkpoint_roundtrip_via_drive_sync_and_stale_pointer_recovery(

@@ -540,6 +540,7 @@ def run_cpu_micro_sft(
                     "global_step": global_step,
                     "sample_cursor": sample_cursor,
                     "tokens_trained": tokens_trained,
+                    "num_input_tokens_seen": tokens_trained,
                     "last_loss": last_loss,
                     "last_lr": last_lr,
                     "total_steps": total_steps,
@@ -597,23 +598,104 @@ def _resolve_max_token_budget(config: RunConfig) -> int | None:
     return None
 
 
-def _read_prior_tokens_trained(resume_from: Path | None) -> int:
+def _read_prior_trainer_state(
+    resume_from: Path | None,
+    *,
+    default_lr: float = 0.0,
+) -> tuple[int, int, float, float, bool]:
+    """Read `(prior_tokens, prior_step, prior_loss, prior_lr, has_num_input_tokens_seen)` from `trainer_state.json`."""
     if resume_from is None:
-        return 0
+        return 0, 0, 0.0, default_lr, False
     state_path = Path(resume_from) / "trainer_state.json"
     if not state_path.is_file():
-        return 0
+        return 0, 0, 0.0, default_lr, False
     try:
         state = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return 0
+        return 0, 0, 0.0, default_lr, False
     if not isinstance(state, Mapping):
-        return 0
+        return 0, 0, 0.0, default_lr, False
+
+    raw_seen = state.get("num_input_tokens_seen")
+    has_num_input_tokens_seen = (
+        isinstance(raw_seen, int) and not isinstance(raw_seen, bool) and raw_seen > 0
+    )
+    prior_tokens = 0
     for key in ("num_input_tokens_seen", "tokens_trained"):
         raw = state.get(key)
         if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
-            return raw
-    return 0
+            prior_tokens = raw
+            break
+
+    raw_step = state.get("global_step")
+    prior_step = (
+        raw_step
+        if isinstance(raw_step, int) and not isinstance(raw_step, bool) and raw_step >= 0
+        else 0
+    )
+
+    prior_loss: float | None = None
+    prior_lr: float | None = None
+    log_history = state.get("log_history")
+    if isinstance(log_history, Sequence):
+        for entry in reversed(log_history):
+            if not isinstance(entry, Mapping):
+                continue
+            if prior_loss is None:
+                for loss_key in ("loss", "train_loss"):
+                    entry_loss = entry.get(loss_key)
+                    if isinstance(entry_loss, (int, float)) and not isinstance(entry_loss, bool):
+                        prior_loss = float(entry_loss)
+                        break
+            if prior_lr is None:
+                entry_lr = entry.get("learning_rate")
+                if isinstance(entry_lr, (int, float)) and not isinstance(entry_lr, bool):
+                    prior_lr = float(entry_lr)
+            if prior_loss is not None and prior_lr is not None:
+                break
+
+    if prior_loss is None:
+        for key in ("last_loss", "loss"):
+            raw_loss = state.get(key)
+            if isinstance(raw_loss, (int, float)) and not isinstance(raw_loss, bool):
+                prior_loss = float(raw_loss)
+                break
+    if prior_lr is None:
+        for key in ("last_lr", "learning_rate"):
+            raw_lr = state.get(key)
+            if isinstance(raw_lr, (int, float)) and not isinstance(raw_lr, bool):
+                prior_lr = float(raw_lr)
+                break
+
+    return (
+        prior_tokens,
+        prior_step,
+        prior_loss if prior_loss is not None else 0.0,
+        prior_lr if prior_lr is not None else default_lr,
+        has_num_input_tokens_seen,
+    )
+
+
+def _read_prior_tokens_trained(resume_from: Path | None) -> int:
+    prior_tokens, _, _, _, _ = _read_prior_trainer_state(resume_from)
+    return prior_tokens
+
+
+def _ensure_checkpoint_tokens_recorded(ckpt_dir: Path, tokens_trained: int) -> None:
+    """Ensure `trainer_state.json` records `num_input_tokens_seen` cleanly when saved."""
+    state_path = ckpt_dir / "trainer_state.json"
+    if not state_path.is_file():
+        return
+    raw_state = json.loads(state_path.read_text(encoding="utf-8"))
+    if not isinstance(raw_state, dict):
+        return
+    existing = raw_state.get("num_input_tokens_seen")
+    existing_valid = (
+        isinstance(existing, int) and not isinstance(existing, bool) and existing >= 0
+    )
+    if not existing_valid or existing < tokens_trained:
+        raw_state["num_input_tokens_seen"] = int(tokens_trained)
+        _write_json_file(state_path, raw_state)
 
 
 class _TokenCountingCollator:
@@ -726,24 +808,94 @@ def run_sft(
             "run on Colab [train] environment or use run_cpu_micro_sft for local CPU tests."
         ) from exc
 
+    if stop_at_step is not None and stop_at_step <= 0:
+        raise ValueError(f"stop_at_step must be > 0, got {stop_at_step}")
+
     work_path = Path(work_dir)
     checkpoints_root = work_path / "checkpoints"
     checkpoints_root.mkdir(parents=True, exist_ok=True)
     collator = _TokenCountingCollator(PreTokenizedSFTCollator(pad_token_id=pad_token_id))
     token_budget = _resolve_max_token_budget(config)
-    prior_tokens = _read_prior_tokens_trained(resume_from)
+    (
+        prior_tokens,
+        prior_step,
+        prior_loss,
+        prior_lr,
+        prior_has_num_input_tokens_seen,
+    ) = _read_prior_trainer_state(resume_from, default_lr=float(config.stage.learning_rate))
+
+    base_backend = _unwrap_backend(active_backend)
+    verification_level: Literal["colab_gpu_run", "mock_only"] = (
+        "colab_gpu_run"
+        if isinstance(base_backend, UnslothBackend) and torch.cuda.is_available()
+        else "mock_only"
+    )
+
+    def _finalize_sft_result(
+        *,
+        global_step: int,
+        final_loss: float,
+        final_lr: float,
+        checkpoint_dirs: list[str],
+        tokens_trained: int,
+        stopped_by_token_budget: bool,
+    ) -> SftRunResult:
+        manifest = build_run_manifest(
+            run_id=config.stage.run_name,
+            config=config,
+            lora_target_modules_matched=matched_targets,
+            trainable_param_count=param_report.trainable_param_count,
+            total_param_count=param_report.total_param_count,
+            verification_level=verification_level,
+            dataset_manifest_sha256=dataset_manifest_sha256,
+            tokens_trained=tokens_trained,
+        )
+        manifest_path = write_run_manifest(manifest, work_path / "run_manifest.json")
+        return SftRunResult(
+            run_id=config.stage.run_name,
+            global_step=global_step,
+            final_loss=final_loss,
+            final_lr=final_lr,
+            checkpoint_dirs=checkpoint_dirs,
+            manifest_path=str(manifest_path),
+            resumed_from=str(resume_from) if resume_from is not None else None,
+            verification_level=verification_level,
+            tokens_trained=tokens_trained,
+            stopped_by_token_budget=stopped_by_token_budget,
+        )
+
+    if token_budget is not None and prior_tokens >= token_budget:
+        return _finalize_sft_result(
+            global_step=prior_step,
+            final_loss=prior_loss,
+            final_lr=prior_lr,
+            checkpoint_dirs=[],
+            tokens_trained=prior_tokens,
+            stopped_by_token_budget=True,
+        )
 
     saved_checkpoints: list[str] = []
 
     def _current_tokens_trained(state: Any) -> int:
         state_tokens = getattr(state, "num_input_tokens_seen", None)
-        if (
+        has_state_tokens = (
             isinstance(state_tokens, int)
             and not isinstance(state_tokens, bool)
             and state_tokens > 0
-        ):
+        )
+        if resume_from is not None:
+            if has_state_tokens:
+                return (
+                    state_tokens
+                    if prior_has_num_input_tokens_seen
+                    else prior_tokens + state_tokens
+                )
+            # Resumed runs fast-forward via skip_first_batches, which can collate skipped
+            # batches; never fall back to collator.tokens_seen when resume_from is set.
+            return prior_tokens
+        if has_state_tokens:
             return state_tokens
-        return prior_tokens + collator.tokens_seen
+        return collator.tokens_seen
 
     class _PostCheckpointCallback(TrainerCallback):
         def on_save(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
@@ -751,13 +903,11 @@ def run_sft(
             step = int(state.global_step)
             ckpt_dir = checkpoints_root / f"checkpoint-{step}"
             _verify_checkpoint_files_present(ckpt_dir)
+            _ensure_checkpoint_tokens_recorded(ckpt_dir, _current_tokens_trained(state))
             saved_checkpoints.append(str(ckpt_dir))
             if on_checkpoint_saved is not None:
                 on_checkpoint_saved(ckpt_dir, step)
             return control
-
-    if stop_at_step is not None and stop_at_step <= 0:
-        raise ValueError(f"stop_at_step must be > 0, got {stop_at_step}")
 
     sft_config = SFTConfig(
         output_dir=str(checkpoints_root),
@@ -849,33 +999,11 @@ def run_sft(
                 final_lr = float(entry["learning_rate"])
                 break
 
-    base_backend = _unwrap_backend(active_backend)
-    verification_level = (
-        "colab_gpu_run"
-        if isinstance(base_backend, UnslothBackend) and torch.cuda.is_available()
-        else "mock_only"
-    )
-    manifest = build_run_manifest(
-        run_id=config.stage.run_name,
-        config=config,
-        lora_target_modules_matched=matched_targets,
-        trainable_param_count=param_report.trainable_param_count,
-        total_param_count=param_report.total_param_count,
-        verification_level=verification_level,
-        dataset_manifest_sha256=dataset_manifest_sha256,
-        tokens_trained=tokens_trained,
-    )
-    manifest_path = write_run_manifest(manifest, work_path / "run_manifest.json")
-
-    return SftRunResult(
-        run_id=config.stage.run_name,
+    return _finalize_sft_result(
         global_step=final_step,
         final_loss=final_loss,
         final_lr=final_lr,
         checkpoint_dirs=saved_checkpoints,
-        manifest_path=str(manifest_path),
-        resumed_from=str(resume_from) if resume_from is not None else None,
-        verification_level=verification_level,
         tokens_trained=tokens_trained,
         stopped_by_token_budget=stopped_by_token_budget,
     )

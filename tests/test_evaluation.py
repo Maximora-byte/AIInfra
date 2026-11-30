@@ -1077,3 +1077,56 @@ def test_openai_compatible_agent_client_multi_turn_local_http_server(tmp_path: P
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_openai_compatible_agent_client_clamps_max_tokens_per_turn() -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    received_payloads: list[dict[str, Any]] = []
+
+    class _RecordingHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            del format, args
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            received_payloads.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            resp = {
+                "id": "chatcmpl-clamp",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"completion_tokens": 1},
+            }
+            encoded = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    with pytest.raises(ValueError, match="max_tokens_per_turn"):
+        OpenAICompatibleAgentClient(
+            api_base="http://127.0.0.1:8000/v1",
+            model="local-qwen38",
+            max_tokens_per_turn=0,
+        )
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RecordingHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = OpenAICompatibleAgentClient(
+            api_base=f"http://127.0.0.1:{port}/v1",
+            model="local-qwen38",
+            max_tokens_per_turn=1024,
+        )
+        client.generate([{"role": "user", "content": "hi"}], max_new_tokens=8192)
+        assert received_payloads[-1]["max_tokens"] == 1024
+
+        client.generate([{"role": "user", "content": "hi"}], max_new_tokens=512)
+        assert received_payloads[-1]["max_tokens"] == 512
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

@@ -412,3 +412,132 @@ def test_real_run_sft_enforces_short_compare_max_token_budget_and_resume(tmp_pat
     assert res_resumed_budget.stopped_by_token_budget is True
     assert res_resumed_budget.tokens_trained == res_two_steps.tokens_trained
 
+
+def test_real_run_sft_short_circuits_when_resumed_checkpoint_reached_token_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from transformers import Trainer
+    from aiinfra.training.manifest import RunManifest
+
+    train_examples, eval_examples, pad_token_id = _build_examples()
+    cfg_seed = _build_run_config(max_steps=4, save_steps=1)
+    res_step2 = run_sft(
+        config=cfg_seed,
+        train_examples=train_examples,
+        eval_examples=eval_examples,
+        work_dir=tmp_path / "seed_work",
+        pad_token_id=pad_token_id,
+        backend=_TinyRealQwen2HybridBackend(seed=1234),
+        stop_at_step=2,
+    )
+    ckpt_2 = Path(res_step2.checkpoint_dirs[-1])
+    prior_step = res_step2.global_step
+    prior_tokens = res_step2.tokens_trained
+    assert prior_step == 2
+    assert prior_tokens > 0
+    ckpt_state = json.loads((ckpt_2 / "trainer_state.json").read_text(encoding="utf-8"))
+    assert ckpt_state["num_input_tokens_seen"] == prior_tokens
+
+    # Resume with max_token_budget already reached (== prior_tokens) -> must short-circuit with 0 optimizer steps.
+    rules = ShortCompareRules(
+        identical_eval_suite="configs/eval/eval_v1.yaml",
+        max_train_samples=100,
+        max_token_budget=prior_tokens,
+        max_eval_new_tokens=64,
+        seed=42,
+        weights={"coding": 1.0},
+    )
+    cfg_budget = _build_run_config(max_steps=10, save_steps=1)
+    cfg_budget = cfg_budget.model_copy(
+        update={"stage": cfg_budget.stage.model_copy(update={"short_compare_rules": rules})}
+    )
+
+    optimizer_steps = 0
+    orig_opt_step = torch.optim.AdamW.step
+
+    def _counting_opt_step(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal optimizer_steps
+        optimizer_steps += 1
+        return orig_opt_step(self, *args, **kwargs)
+
+    trainer_train_calls = 0
+    orig_trainer_train = Trainer.train
+
+    def _counting_trainer_train(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal trainer_train_calls
+        trainer_train_calls += 1
+        return orig_trainer_train(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.optim.AdamW, "step", _counting_opt_step)
+    monkeypatch.setattr(Trainer, "train", _counting_trainer_train)
+
+    saved_events: list[tuple[Path, int]] = []
+    res_short = run_sft(
+        config=cfg_budget,
+        train_examples=train_examples,
+        eval_examples=eval_examples,
+        work_dir=tmp_path / "resume_already_done",
+        pad_token_id=pad_token_id,
+        resume_from=ckpt_2,
+        on_checkpoint_saved=lambda p, s: saved_events.append((p, s)),
+        backend=_TinyRealQwen2HybridBackend(seed=1234),
+    )
+
+    assert optimizer_steps == 0
+    assert trainer_train_calls == 0
+    assert saved_events == []
+    assert res_short.global_step == prior_step
+    assert res_short.tokens_trained == prior_tokens
+    assert res_short.stopped_by_token_budget is True
+    assert res_short.resumed_from == str(ckpt_2)
+    assert res_short.checkpoint_dirs == []
+    assert Path(res_short.manifest_path).is_file()
+    manifest = RunManifest.model_validate_json(
+        Path(res_short.manifest_path).read_text(encoding="utf-8")
+    )
+    assert manifest.tokens_trained == prior_tokens
+
+    # Also verify resuming a checkpoint with num_input_tokens_seen == 0 under token_budget
+    # records num_input_tokens_seen cleanly when saved and ignores skipped-batch collator counts.
+    legacy_ckpt = tmp_path / "legacy_ckpt" / "checkpoint-1"
+    res_step1 = run_sft(
+        config=cfg_seed,
+        train_examples=train_examples,
+        eval_examples=eval_examples,
+        work_dir=tmp_path / "legacy_seed",
+        pad_token_id=pad_token_id,
+        backend=_TinyRealQwen2HybridBackend(seed=1234),
+        stop_at_step=1,
+    )
+    import shutil
+
+    shutil.copytree(res_step1.checkpoint_dirs[-1], legacy_ckpt)
+    legacy_state_path = legacy_ckpt / "trainer_state.json"
+    legacy_state = json.loads(legacy_state_path.read_text(encoding="utf-8"))
+    legacy_state["num_input_tokens_seen"] = 0
+    legacy_state_path.write_text(json.dumps(legacy_state, indent=2), encoding="utf-8")
+
+    step2_only_tokens = prior_tokens - res_step1.tokens_trained
+    rules_after_legacy = rules.model_copy(update={"max_token_budget": step2_only_tokens})
+    cfg_legacy_resume = cfg_budget.model_copy(
+        update={"stage": cfg_budget.stage.model_copy(update={"short_compare_rules": rules_after_legacy})}
+    )
+    res_legacy_resume = run_sft(
+        config=cfg_legacy_resume,
+        train_examples=train_examples,
+        eval_examples=eval_examples,
+        work_dir=tmp_path / "legacy_resume_work",
+        pad_token_id=pad_token_id,
+        resume_from=legacy_ckpt,
+        backend=_TinyRealQwen2HybridBackend(seed=1234),
+    )
+    assert res_legacy_resume.global_step == 2
+    assert res_legacy_resume.stopped_by_token_budget is True
+    assert res_legacy_resume.tokens_trained == step2_only_tokens
+    saved_legacy_state = json.loads(
+        (Path(res_legacy_resume.checkpoint_dirs[-1]) / "trainer_state.json").read_text(encoding="utf-8")
+    )
+    assert saved_legacy_state["num_input_tokens_seen"] == step2_only_tokens
+
+

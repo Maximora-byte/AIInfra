@@ -180,9 +180,43 @@ subprocess.run(
             """# @title 5. Restore Verified Drive Checkpoint & Dispatch `python -m aiinfra.cli`
 import subprocess
 import sys
+from pathlib import Path
 
 if ACTION not in {"preflight", "train", "eval", "export"}:
     raise ValueError(f"Unsupported ACTION: {ACTION}")
+
+drive_data_dir = (
+    Path(DRIVE_ROOT)
+    / "datasets"
+    / Path(MODEL_CONFIG).stem
+    / Path(DATA_CONFIG).stem
+    / Path(STAGE_CONFIG).stem
+)
+
+if ACTION == "train" and not (drive_data_dir / "train.jsonl").is_file():
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "aiinfra.cli",
+            "prepare-data",
+            "--model",
+            MODEL_CONFIG,
+            "--data",
+            DATA_CONFIG,
+            "--stage",
+            STAGE_CONFIG,
+            "--output-dir",
+            str(drive_data_dir),
+        ],
+        check=True,
+    )
+
+data_dir_args = (
+    ["--data-dir", str(drive_data_dir)]
+    if (drive_data_dir / "train.jsonl").is_file()
+    else []
+)
 
 if ACTION != "preflight":
     subprocess.run(
@@ -201,6 +235,7 @@ if ACTION != "preflight":
             DATA_CONFIG,
             "--stage",
             STAGE_CONFIG,
+            *data_dir_args,
         ],
         check=True,
     )
@@ -222,6 +257,7 @@ if ACTION == "train":
             DATA_CONFIG,
             "--stage",
             STAGE_CONFIG,
+            *data_dir_args,
             "--resume",
             "--sync-to-drive",
         ],
@@ -243,6 +279,7 @@ if ACTION == "train":
             DATA_CONFIG,
             "--stage",
             STAGE_CONFIG,
+            *data_dir_args,
             "--skip-if-verified",
         ],
         check=True,
@@ -285,10 +322,9 @@ elif ACTION == "export":
         STAGE_CONFIG,
         "--export-config",
         EXPORT_CONFIG,
-        "--work-dir",
-        WORK_DIR,
         "--drive-dir",
         DRIVE_ROOT,
+        *data_dir_args,
     ]
     if EXPORT_DRY_RUN or not BASE_MODEL_DIR.strip():
         export_cmd.append("--dry-run-preflight")

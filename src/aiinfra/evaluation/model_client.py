@@ -22,6 +22,7 @@ class OpenAICompatibleAgentClient:
         timeout_seconds: float = 120.0,
         temperature: float = 0.0,
         seed: int | None = None,
+        max_tokens_per_turn: int | None = None,
     ) -> None:
         if not isinstance(api_base, str) or not api_base.strip():
             raise ValueError("api_base must be a non-empty URL string")
@@ -37,6 +38,14 @@ class OpenAICompatibleAgentClient:
             raise ValueError(f"timeout_seconds must be > 0, got {timeout_seconds}")
         if not math.isfinite(temperature) or temperature < 0.0:
             raise ValueError(f"temperature must be >= 0, got {temperature}")
+        if max_tokens_per_turn is not None and (
+            isinstance(max_tokens_per_turn, bool)
+            or not isinstance(max_tokens_per_turn, int)
+            or max_tokens_per_turn <= 0
+        ):
+            raise ValueError(
+                f"max_tokens_per_turn must be a positive integer or None, got {max_tokens_per_turn!r}"
+            )
 
         self.api_base = cleaned_base
         self.model = model.strip()
@@ -44,6 +53,7 @@ class OpenAICompatibleAgentClient:
         self.timeout_seconds = float(timeout_seconds)
         self.temperature = float(temperature)
         self.seed = seed
+        self.max_tokens_per_turn = int(max_tokens_per_turn) if max_tokens_per_turn is not None else None
 
         if cleaned_base.endswith("/chat/completions"):
             self.endpoint_url = cleaned_base
@@ -69,10 +79,16 @@ class OpenAICompatibleAgentClient:
         if max_new_tokens <= 0:
             raise ValueError(f"max_new_tokens must be > 0, got {max_new_tokens}")
 
+        effective_max_tokens = (
+            min(int(max_new_tokens), self.max_tokens_per_turn)
+            if self.max_tokens_per_turn is not None
+            else int(max_new_tokens)
+        )
+
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
-            "max_tokens": int(max_new_tokens),
+            "max_tokens": effective_max_tokens,
             "temperature": self.temperature,
         }
         if self.seed is not None:

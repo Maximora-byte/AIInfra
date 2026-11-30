@@ -1844,6 +1844,7 @@ def eval_cmd(
                 api_base=api_base.strip(),
                 model=served_model,
                 seed=run_cfg.eval.seed,
+                max_tokens_per_turn=effective_eval_cfg.max_new_tokens,
             )
             sandbox = DockerSandboxExecutor(image=docker_image)
             verification_level = "local_docker_integration"
