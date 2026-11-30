@@ -131,7 +131,7 @@
         "latest_on_pypi": "5.2.0"
       },
       "typer": {
-        "spec": "==0.29.3",
+        "spec": "==0.28.0",
         "pypi_verified": true,
         "latest_on_pypi": "0.29.3"
       },
