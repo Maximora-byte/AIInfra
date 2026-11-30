@@ -5,26 +5,28 @@ val_ratio: 0.1
 test_ratio: 0.1
 seed: 42
 sources:
-  - name: "cybersec_cwe_fixes"
-    repo_id: "aiinfra-curated/cwe-audit-patches"
-    revision: "1111111111111111111111111111111111111111"
-    revision_verified: false
+  - name: "primus_reasoning"
+    repo_id: "trendmicro-ailab/Primus-Reasoning"
+    # gated: "auto" (free auto-accept on HF requiring read-only token, NOT write token)
+    revision: "9706c39afcb1649e2212498edba59e901e1535f9"
+    revision_verified: true
     domain: "security_code"
     usage: "train"
-    group_key: "cve_or_repo_id"
+    group_key: "id"
     field_mapping:
-      prompt: "instruction"
-      response: "patch_analysis"
+      prompt: "prompt"
+      response: "response"
+      thinking: "reasoning"
     weight: 1.0
     max_samples: 400
 
-  - name: "swe_smith"
-    repo_id: "SWE-bench/SWE-smith"
-    revision: "2222222222222222222222222222222222222222"
-    revision_verified: false
+  - name: "swe_smith_trajectories"
+    repo_id: "SWE-bench/SWE-smith-trajectories"
+    revision: "08e109b4a59eaeebf80e4675cd125d42e7ac99a4"
+    revision_verified: true
     domain: "coding"
     usage: "train"
-    group_key: "repo"
+    group_key: "instance_id"
     field_mapping:
       messages: "messages"
     weight: 1.0
@@ -32,8 +34,8 @@ sources:
 
   - name: "toucan_1_5m"
     repo_id: "Agent-Ark/Toucan-1.5M"
-    revision: "3333333333333333333333333333333333333333"
-    revision_verified: false
+    revision: "0df3cf37f2abefb380370cfb02eabea2a35ae782"
+    revision_verified: true
     domain: "agent_tool"
     usage: "train"
     group_key: "conversation_group"
@@ -45,8 +47,8 @@ sources:
 
   - name: "openthoughts_114k"
     repo_id: "open-thoughts/OpenThoughts-114k"
-    revision: "4444444444444444444444444444444444444444"
-    revision_verified: false
+    revision: "bd093c3994fd54d2390985b66988ddf282a55eb6"
+    revision_verified: true
     domain: "reasoning_anchor"
     usage: "train"
     group_key: "problem_id"

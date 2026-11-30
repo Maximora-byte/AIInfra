@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
 from aiinfra.config_schema import (
+    FULL_COMMIT_SHA_RE,
     IMMUTABLE_SHA_RE,
     ColabTrainPinsConfig,
     DataMixConfig,
@@ -21,6 +23,9 @@ from aiinfra.config_schema import (
     ShortCompareRules,
     StageConfig,
     StorageConfig,
+    UnverifiedConfigError,
+    assert_source_verified_for_live_download,
+    assert_verified_for_live_run,
     load_run_config,
     load_yaml_model,
 )
@@ -29,6 +34,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CONFIGS_DIR = REPO_ROOT / "configs"
 
 VERIFIED_OFFICIAL_SHA = "f8da4afee6ecfe80f98795d2685d1569a5a74a57"
+VERIFIED_HUIHUI_SHA = "739e3c5b89849f6c238ce1e5b70008612ae42cdd"
+VERIFIED_TEMPLATE_SHA256 = "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041"
 VALID_TEMPLATE_SHA256 = "a" * 64
 
 
@@ -209,13 +216,18 @@ def test_all_shipped_yaml_configs_load_cleanly() -> None:
     assert official.repo_id == "Qwen/Qwen3.8-27B"
     assert official.revision == VERIFIED_OFFICIAL_SHA
     assert official.revision_verified is True
+    assert official.template_sha256 == VERIFIED_TEMPLATE_SHA256
+    assert official.template_sha256_verified is True
     assert official.backend == "unsloth"
 
     huihui = load_yaml_model(
         CONFIGS_DIR / "models" / "qwen38_27b_huihui.yaml", ModelConfig
     )
     assert huihui.repo_id == "huihui-ai/Huihui-Qwen3.8-27B-abliterated"
-    assert huihui.revision_verified is False
+    assert huihui.revision == VERIFIED_HUIHUI_SHA
+    assert huihui.revision_verified is True
+    assert huihui.template_sha256 == VERIFIED_TEMPLATE_SHA256
+    assert huihui.template_sha256_verified is True
     assert huihui.backend == "unsloth"
 
     # Hardware profiles
@@ -256,13 +268,27 @@ def test_all_shipped_yaml_configs_load_cleanly() -> None:
         "agent_tool",
         "reasoning_anchor",
     }
+    assert [s.repo_id for s in sft_v1_mix.sources] == [
+        "trendmicro-ailab/Primus-Reasoning",
+        "SWE-bench/SWE-smith-trajectories",
+        "Agent-Ark/Toucan-1.5M",
+        "open-thoughts/OpenThoughts-114k",
+    ]
+    assert all(s.revision_verified is True and len(s.revision) == 40 for s in sft_v1_mix.sources)
 
     sft_short_data = load_yaml_model(
         CONFIGS_DIR / "data" / "sft_short_compare.yaml", DataMixConfig
     )
     assert sft_short_data.min_thinking_ratio == pytest.approx(0.70)
     assert sft_short_data.overlength_drop_warn_threshold == pytest.approx(0.30)
-    assert len(sft_short_data.sources) >= 1
+    assert len(sft_short_data.sources) >= 4
+    assert [s.repo_id for s in sft_short_data.sources] == [
+        "trendmicro-ailab/Primus-Reasoning",
+        "SWE-bench/SWE-smith-trajectories",
+        "Agent-Ark/Toucan-1.5M",
+        "open-thoughts/OpenThoughts-114k",
+    ]
+    assert all(s.revision_verified is True and len(s.revision) == 40 for s in sft_short_data.sources)
 
     smoke_local = load_yaml_model(
         CONFIGS_DIR / "data" / "smoke_local.yaml", DataMixConfig
@@ -432,3 +458,134 @@ def test_strict_model_rejects_non_finite_floats(bad_float: float) -> None:
             seed=42,
             weights={"security_code": bad_float},
         )
+
+
+def test_assert_verified_for_live_run_rejects_unverified_abbreviated_and_placeholder_revisions() -> None:
+    assert FULL_COMMIT_SHA_RE == r"^[0-9a-f]{40}$"
+    assert issubclass(UnverifiedConfigError, ValueError)
+
+    base_run = load_run_config(
+        model_path=CONFIGS_DIR / "models" / "qwen38_27b_official.yaml",
+        hardware_path=CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml",
+        storage_path=CONFIGS_DIR / "storage" / "drive_primary.yaml",
+        data_path=CONFIGS_DIR / "data" / "sft_v1_mix.yaml",
+        stage_path=CONFIGS_DIR / "stages" / "sft_v1.yaml",
+    )
+    assert_verified_for_live_run(base_run)
+
+    huihui_run = load_run_config(
+        model_path=CONFIGS_DIR / "models" / "qwen38_27b_huihui.yaml",
+        hardware_path=CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml",
+        storage_path=CONFIGS_DIR / "storage" / "drive_primary.yaml",
+        data_path=CONFIGS_DIR / "data" / "sft_short_compare.yaml",
+        stage_path=CONFIGS_DIR / "stages" / "sft_short_compare.yaml",
+    )
+    assert_verified_for_live_run(huihui_run)
+
+    # Model rejections: abbreviated 7-char SHA, repeated-char placeholder, revision_verified=False,
+    # template_sha256_verified=False, repeated-char placeholder template_sha256.
+    bad_models = [
+        base_run.model.model_copy(update={"revision": "f8da4af"}),
+        base_run.model.model_copy(update={"revision": "1" * 40}),
+        base_run.model.model_copy(update={"revision": "0" * 40}),
+        base_run.model.model_copy(update={"revision": "a" * 40}),
+        base_run.model.model_copy(update={"revision_verified": False}),
+        base_run.model.model_copy(update={"template_sha256_verified": False}),
+        base_run.model.model_copy(update={"template_sha256": "1" * 64}),
+        base_run.model.model_copy(update={"template_sha256": "0" * 64}),
+    ]
+    for bad_model in bad_models:
+        bad_run = base_run.model_copy(update={"model": bad_model})
+        with pytest.raises(UnverifiedConfigError):
+            assert_verified_for_live_run(bad_run, check_model=True, check_data=False)
+
+    # Bypassing model checks succeeds if data is verified.
+    assert_verified_for_live_run(
+        base_run.model_copy(update={"model": bad_models[0]}),
+        check_model=False,
+        check_data=True,
+    )
+
+    # Dataset source rejections for non-local/* sources
+    valid_remote_src = DataSourceSpec(
+        name="swe_smith_trajectories",
+        repo_id="SWE-bench/SWE-smith-trajectories",
+        revision="08e109b4a59eaeebf80e4675cd125d42e7ac99a4",
+        revision_verified=True,
+        domain="coding",
+    )
+    assert_source_verified_for_live_download(valid_remote_src)
+
+    for bad_src in [
+        valid_remote_src.model_copy(update={"revision": "08e109b"}),
+        valid_remote_src.model_copy(update={"revision": "1" * 40}),
+        valid_remote_src.model_copy(update={"revision": "0" * 40}),
+        valid_remote_src.model_copy(update={"revision": "a" * 40}),
+        valid_remote_src.model_copy(update={"revision_verified": False}),
+    ]:
+        with pytest.raises(UnverifiedConfigError):
+            assert_source_verified_for_live_download(bad_src)
+        bad_data_run = base_run.model_copy(
+            update={"data": base_run.data.model_copy(update={"sources": [bad_src]})}
+        )
+        with pytest.raises(UnverifiedConfigError):
+            assert_verified_for_live_run(bad_data_run, check_model=False, check_data=True)
+
+    # local/* sources remain allowed even with revision_verified=False or synthetic hashes.
+    smoke_run = load_run_config(
+        model_path=CONFIGS_DIR / "models" / "qwen38_27b_official.yaml",
+        hardware_path=CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml",
+        storage_path=CONFIGS_DIR / "storage" / "drive_primary.yaml",
+        data_path=CONFIGS_DIR / "data" / "smoke_local.yaml",
+        stage_path=CONFIGS_DIR / "stages" / "sft_smoke.yaml",
+    )
+    assert_verified_for_live_run(smoke_run, check_model=True, check_data=True)
+    local_synthetic = DataSourceSpec(
+        name="local_test",
+        repo_id="local/synthetic-smoke",
+        revision="1" * 40,
+        revision_verified=False,
+        domain="coding",
+    )
+    assert_source_verified_for_live_download(local_synthetic)
+
+
+def test_verification_record_matches_shipped_configs() -> None:
+    record_path = REPO_ROOT / "docs" / "superpowers" / "verification" / "2026-11-30-hf-revisions-verified.json"
+    assert record_path.is_file()
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+
+    for model_file in ("qwen38_27b_official.yaml", "qwen38_27b_huihui.yaml"):
+        model_cfg = load_yaml_model(CONFIGS_DIR / "models" / model_file, ModelConfig)
+        rec = record["models"][model_cfg.repo_id]
+        assert rec["verified_revision"] == model_cfg.revision
+        assert rec["template_sha256"] == model_cfg.template_sha256
+        assert rec["template_bytes"] == 8952
+        assert rec["has_function_tag"] is True
+        assert rec["has_reasoning_content"] is True
+        assert model_cfg.revision_verified is True
+        assert model_cfg.template_sha256_verified is True
+
+    for data_file in ("sft_v1_mix.yaml", "sft_short_compare.yaml"):
+        data_cfg = load_yaml_model(CONFIGS_DIR / "data" / data_file, DataMixConfig)
+        for src in data_cfg.sources:
+            rec = record["datasets"]["enabled_v1"][src.repo_id]
+            assert rec["revision"] == src.revision
+            assert src.revision_verified is True
+
+    assert set(record["datasets"]["reference"].keys()) == {
+        "trendmicro-ailab/Primus-Instruct",
+        "collinear-ai/cwe-bench",
+        "SWE-bench/SWE-smith",
+        "nvidia/OpenCodeReasoning-2",
+    }
+    for ref in record["datasets"]["reference"].values():
+        assert len(ref["revision"]) == 40
+
+    pins_cfg = load_yaml_model(CONFIGS_DIR / "env" / "colab_train_pins.yaml", ColabTrainPinsConfig)
+    pin_records = record["colab_train_pins"]["packages"]
+    assert set(pin_records.keys()) == set(pins_cfg.packages.keys())
+    assert len(pin_records) == 12
+    for pkg, spec in pins_cfg.packages.items():
+        assert pin_records[pkg]["spec"] == spec
+        assert pin_records[pkg]["pypi_verified"] is True

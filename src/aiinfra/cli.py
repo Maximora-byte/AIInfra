@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import shlex
 import shutil
@@ -51,6 +52,9 @@ from aiinfra.config_schema import (
     RunConfig,
     StageConfig,
     StorageConfig,
+    UnverifiedConfigError,
+    assert_source_verified_for_live_download,
+    assert_verified_for_live_run,
     load_run_config,
     load_yaml_model,
 )
@@ -102,6 +106,7 @@ app = typer.Typer(
     add_completion=False,
     help="Qwen3.8-27B training, evaluation, Drive checkpointing, and multimodal export CLI.",
 )
+logger = logging.getLogger(__name__)
 
 _CHECKPOINT_DIR_RE = re.compile(r"^checkpoint-(\d+)$")
 
@@ -821,6 +826,16 @@ def prepare_data_cmd(
                 raise ValueError(
                     f"Sources with revision_verified=False under --verify-revisions: {unverified}"
                 )
+        if fixture_dir is None:
+            for src in data_cfg.sources:
+                if not src.repo_id.startswith("local/"):
+                    assert_source_verified_for_live_download(src)
+        is_offline_fixture = fixture_dir is not None or (
+            bool(data_cfg.sources) and all(src.repo_id.startswith("local/") for src in data_cfg.sources)
+        )
+        execution_mode = "offline_fixture" if is_offline_fixture else "live"
+        if is_offline_fixture:
+            logger.info("prepare-data running in offline fixture mode (fixture_dir=%s)", fixture_dir)
         samples = _load_samples_for_mix(data_cfg, fixture_dir=fixture_dir)
         tokenizer = OfflineQwen38Tokenizer()
         manifest = build_datasets(
@@ -834,7 +849,16 @@ def prepare_data_cmd(
         typer.echo(f"prepare-data failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
-    typer.echo(json.dumps({"output_dir": str(output_dir), "manifest": manifest.model_dump()}, indent=2))
+    typer.echo(
+        json.dumps(
+            {
+                "execution_mode": execution_mode,
+                "output_dir": str(output_dir),
+                "manifest": manifest.model_dump(),
+            },
+            indent=2,
+        )
+    )
 
 
 @app.command("train")
@@ -913,9 +937,22 @@ def train_cmd(
 
     resolved_work = work_dir or _default_work_dir(run_cfg)
     resolved_drive_run = drive_run_dir or _default_drive_run_dir(run_cfg)
+    is_offline_fixture = cpu_micro_smoke or fixture_dir is not None
+    execution_mode = "offline_fixture" if is_offline_fixture else "live"
+    if is_offline_fixture:
+        logger.info(
+            "train running in offline fixture mode (cpu_micro_smoke=%s, fixture_dir=%s)",
+            cpu_micro_smoke,
+            fixture_dir,
+        )
 
     if not cpu_micro_smoke:
         try:
+            assert_verified_for_live_run(
+                run_cfg,
+                check_model=True,
+                check_data=(data_dir is None and fixture_dir is None),
+            )
             drive_probe_anchor = _resolve_train_drive_probe_anchor(
                 drive_run_dir=resolved_drive_run,
                 configured_drive_root=Path(run_cfg.storage.drive_root),
@@ -923,8 +960,8 @@ def train_cmd(
             )
             probe = probe_hardware(temp_dir=resolved_work, drive_dir=drive_probe_anchor)
             validate_hardware_against_profile(probe, run_cfg.hardware, run_cfg.storage)
-        except HardwareMismatchError as exc:
-            typer.echo(f"Hardware/storage guard failed: {exc}", err=True)
+        except (UnverifiedConfigError, HardwareMismatchError) as exc:
+            typer.echo(f"Live run / hardware guard failed: {exc}", err=True)
             raise typer.Exit(code=1) from exc
 
     try:
@@ -1045,6 +1082,7 @@ def train_cmd(
         typer.echo(f"Training failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
+    result = result.model_copy(update={"execution_mode": execution_mode})
     typer.echo(result.model_dump_json(indent=2))
 
 
@@ -1486,6 +1524,8 @@ def export_cmd(
         )
         assert run_cfg.export is not None
         cfg_export = run_cfg.export
+        if not dry_run_preflight:
+            assert_verified_for_live_run(run_cfg, check_model=True, check_data=False)
         resolved_dataset_sha256 = _resolve_dataset_sha256(
             run_cfg,
             dataset_manifest_path=dataset_manifest,
@@ -1639,8 +1679,11 @@ def export_cmd(
 
 @app.command("colab-launch")
 def colab_launch_cmd(
+    model: Path = typer.Option(_DEFAULT_MODEL, "--model", help="ModelConfig YAML path."),
     hardware: Path = typer.Option(_DEFAULT_HARDWARE, "--hardware", help="HardwareConfig YAML path."),
     storage: Path = typer.Option(_DEFAULT_STORAGE, "--storage", help="StorageConfig YAML path."),
+    data: Path = typer.Option(_DEFAULT_DATA, "--data", help="DataMixConfig YAML path."),
+    stage: Path = typer.Option(_DEFAULT_STAGE, "--stage", help="StageConfig YAML path."),
     session: str = typer.Option("aiinfra-qwen38", "--session", help="Colab CLI session name."),
     remote_cmd: str = typer.Option(
         "python -m aiinfra.cli preflight --data configs/data/smoke_local.yaml --stage configs/stages/sft_smoke.yaml",
@@ -1654,24 +1697,36 @@ def colab_launch_cmd(
     drive_mount_path: str = typer.Option(
         "/content/drive", "--drive-mount-path", help="Drive mount target inside Colab VM."
     ),
+    pins: Path = typer.Option(
+        Path("configs/env/colab_train_pins.yaml"),
+        "--pins",
+        help="Pinned Colab CUDA dependency YAML.",
+    ),
     dry_run: bool = typer.Option(
         True,
         "--dry-run/--execute",
         help="Print single-shot commands safely (default) or execute them via colab-cli.",
     ),
 ) -> None:
-    """Build or run single-shot `google-colab-cli v0.8.0` (`new` -> `drivemount` -> `exec`) commands."""
+    """Build or run single-shot `google-colab-cli v0.8.0` (`new` -> `drivemount` -> `install` -> `exec`) commands."""
     try:
-        hw_cfg = load_yaml_model(_resolve_repo_path(hardware), HardwareConfig)
-        load_yaml_model(_resolve_repo_path(storage), StorageConfig)
+        run_cfg = _load_run_cfg_from_flags(
+            model=model,
+            hardware=hardware,
+            storage=storage,
+            data=data,
+            stage=stage,
+        )
+        assert_verified_for_live_run(run_cfg, check_model=True, check_data=True)
         commands = build_colab_cli_commands(
-            gpu=hw_cfg.gpu_type,
+            gpu=run_cfg.hardware.gpu_type,
             session=session,
             drive_mount_path=drive_mount_path,
             remote_python_cmd=remote_cmd,
             colab_bin=colab_bin,
             high_mem=high_mem,
             max_retries=DEFAULT_MAX_RETRIES,
+            pins_path=_resolve_repo_path(pins),
         )
         exec_stdin = (
             None
@@ -1701,8 +1756,12 @@ def colab_launch_cmd(
         )
         raise typer.Exit(code=1)
 
-    for idx, cmd in enumerate(commands):
-        stdin_data = exec_stdin if (idx == 2 and exec_stdin is not None) else None
+    for cmd in commands:
+        stdin_data = (
+            exec_stdin
+            if (len(cmd) >= 2 and cmd[1] == "exec" and exec_stdin is not None)
+            else None
+        )
         proc = subprocess.run(cmd, input=stdin_data, text=True, check=False)
         if proc.returncode != 0:
             typer.echo(

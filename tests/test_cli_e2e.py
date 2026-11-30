@@ -15,6 +15,7 @@ from typer.testing import CliRunner
 
 import aiinfra.cli as cli_mod
 from aiinfra.cli import app
+from aiinfra.colab_runners.cli_launcher import load_colab_pip_install_specs
 from aiinfra.colab_runners.hardware import HardwareProbe
 from aiinfra.colab_runners.notebook_gen import build_colab_notebook_dict
 from aiinfra.config_schema import ColabTrainPinsConfig, load_run_config, load_yaml_model
@@ -595,10 +596,12 @@ def test_cli_generate_notebook_check_and_colab_launch_dry_run(tmp_path: Path) ->
     assert launch_payload["mode"] == "dry_run"
     assert launch_payload["max_retries"] == 0
     cmds = launch_payload["commands"]
-    assert len(cmds) == 3
+    expected_pins = load_colab_pip_install_specs(CONFIGS_DIR / "env" / "colab_train_pins.yaml")
+    assert len(cmds) == 4
     assert cmds[0] == ["colab", "new", "--gpu", "G4", "-s", "qwen38-dryrun"]
     assert cmds[1] == ["colab", "drivemount", "-s", "qwen38-dryrun", "/content/drive"]
-    assert cmds[2][:4] == ["colab", "exec", "-s", "qwen38-dryrun"]
+    assert cmds[2] == ["colab", "install", "-s", "qwen38-dryrun", *expected_pins]
+    assert cmds[3][:4] == ["colab", "exec", "-s", "qwen38-dryrun"]
     assert "AIINFRA_CMD" in launch_payload["exec_stdin"]
 
     # Verify colab_train_pins.yaml includes all CLI runtime dependencies.
@@ -1533,5 +1536,341 @@ def test_cli_dataset_manifest_and_sha256_parity_across_sync_train_and_export(
     )
     assert export_with_sha.exit_code == 0, export_with_sha.output
     assert json.loads(export_with_sha.output)["status"] == "merged_only"
+
+
+def test_cli_live_runs_block_unverified_abbreviated_and_placeholder_configs_upfront(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    verified_model = (CONFIGS_DIR / "models" / "qwen38_27b_official.yaml").read_text(encoding="utf-8")
+
+    bad_model_unverified_rev = tmp_path / "bad_model_unverified_rev.yaml"
+    bad_model_unverified_rev.write_text(
+        (
+            'name: "bad_rev"\n'
+            'repo_id: "Qwen/Qwen3.8-27B"\n'
+            'revision: "f8da4afee6ecfe80f98795d2685d1569a5a74a57"\n'
+            "revision_verified: false\n"
+            'template_source: "Qwen/Qwen3.8-27B@f8da4afee6ecfe80f98795d2685d1569a5a74a57:chat_template.jinja"\n'
+            'template_sha256: "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041"\n'
+            "template_sha256_verified: true\n"
+            'backend: "unsloth"\n'
+        ),
+        encoding="utf-8",
+    )
+
+    bad_model_unverified_tmpl = tmp_path / "bad_model_unverified_tmpl.yaml"
+    bad_model_unverified_tmpl.write_text(
+        (
+            'name: "bad_tmpl"\n'
+            'repo_id: "Qwen/Qwen3.8-27B"\n'
+            'revision: "f8da4afee6ecfe80f98795d2685d1569a5a74a57"\n'
+            "revision_verified: true\n"
+            'template_source: "Qwen/Qwen3.8-27B@f8da4afee6ecfe80f98795d2685d1569a5a74a57:chat_template.jinja"\n'
+            'template_sha256: "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041"\n'
+            "template_sha256_verified: false\n"
+            'backend: "unsloth"\n'
+        ),
+        encoding="utf-8",
+    )
+
+    bad_model_abbrev = tmp_path / "bad_model_abbrev.yaml"
+    bad_model_abbrev.write_text(
+        (
+            'name: "bad_abbrev"\n'
+            'repo_id: "Qwen/Qwen3.8-27B"\n'
+            'revision: "f8da4af"\n'
+            "revision_verified: true\n"
+            'template_source: "Qwen/Qwen3.8-27B@f8da4af:chat_template.jinja"\n'
+            'template_sha256: "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041"\n'
+            "template_sha256_verified: true\n"
+            'backend: "unsloth"\n'
+        ),
+        encoding="utf-8",
+    )
+
+    bad_model_placeholder = tmp_path / "bad_model_placeholder.yaml"
+    bad_model_placeholder.write_text(
+        (
+            'name: "bad_placeholder"\n'
+            'repo_id: "Qwen/Qwen3.8-27B"\n'
+            f'revision: "{"1" * 40}"\n'
+            "revision_verified: true\n"
+            'template_source: "Qwen/Qwen3.8-27B:chat_template.jinja"\n'
+            'template_sha256: "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041"\n'
+            "template_sha256_verified: true\n"
+            'backend: "unsloth"\n'
+        ),
+        encoding="utf-8",
+    )
+
+    bad_data_unverified = tmp_path / "bad_data_unverified.yaml"
+    bad_data_unverified.write_text(
+        (
+            'name: "bad_remote_data"\n'
+            "sources:\n"
+            '  - name: "swe_smith_trajectories"\n'
+            '    repo_id: "SWE-bench/SWE-smith-trajectories"\n'
+            '    revision: "08e109b4a59eaeebf80e4675cd125d42e7ac99a4"\n'
+            "    revision_verified: false\n"
+            '    domain: "coding"\n'
+        ),
+        encoding="utf-8",
+    )
+
+    bad_data_placeholder = tmp_path / "bad_data_placeholder.yaml"
+    bad_data_placeholder.write_text(
+        (
+            'name: "bad_remote_placeholder"\n'
+            "sources:\n"
+            '  - name: "swe_smith_trajectories"\n'
+            '    repo_id: "SWE-bench/SWE-smith-trajectories"\n'
+            f'    revision: "{"1" * 40}"\n'
+            "    revision_verified: true\n"
+            '    domain: "coding"\n'
+        ),
+        encoding="utf-8",
+    )
+
+    valid_model_path = tmp_path / "valid_model.yaml"
+    valid_model_path.write_text(verified_model, encoding="utf-8")
+
+    # Track that GPU probe / backend load / HF load_dataset / merge / colab new NEVER execute.
+    probe_calls = 0
+    backend_calls = 0
+    hf_calls = 0
+    merge_calls = 0
+    colab_subprocess_calls = 0
+
+    def _forbidden_probe(*args, **kwargs):
+        nonlocal probe_calls
+        probe_calls += 1
+        raise AssertionError("probe_hardware must not be called for unverified config")
+
+    def _forbidden_backend(*args, **kwargs):
+        nonlocal backend_calls
+        backend_calls += 1
+        raise AssertionError("get_backend must not be called for unverified config")
+
+    def _forbidden_load_dataset(*args, **kwargs):
+        nonlocal hf_calls
+        hf_calls += 1
+        raise AssertionError("load_dataset must not be called for unverified config")
+
+    def _forbidden_merge(*args, **kwargs):
+        nonlocal merge_calls
+        merge_calls += 1
+        raise AssertionError("merge_lora_preserving_multimodal must not be called for unverified config")
+
+    def _forbidden_colab_run(*args, **kwargs):
+        nonlocal colab_subprocess_calls
+        colab_subprocess_calls += 1
+        raise AssertionError("subprocess.run must not be called for unverified config")
+
+    fake_datasets_mod = ModuleType("datasets")
+    fake_datasets_mod.load_dataset = _forbidden_load_dataset  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "datasets", fake_datasets_mod)
+    monkeypatch.setattr(cli_mod, "probe_hardware", _forbidden_probe)
+    monkeypatch.setattr(cli_mod, "get_backend", _forbidden_backend)
+    monkeypatch.setattr(cli_mod, "merge_lora_preserving_multimodal", _forbidden_merge)
+    monkeypatch.setattr(cli_mod.shutil, "which", lambda name: "/usr/bin/colab" if name == "colab" else None)
+    monkeypatch.setattr(cli_mod.subprocess, "run", _forbidden_colab_run)
+
+    # 1. colab-launch blocks unverified model & data even in --dry-run and in --execute
+    for bad_model in (bad_model_unverified_rev, bad_model_unverified_tmpl, bad_model_abbrev, bad_model_placeholder):
+        for mode_flag in ("--dry-run", "--execute"):
+            res = runner.invoke(
+                app,
+                [
+                    "colab-launch",
+                    "--model",
+                    str(bad_model),
+                    "--data",
+                    str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+                    mode_flag,
+                ],
+            )
+            assert res.exit_code != 0
+
+    for bad_data in (bad_data_unverified, bad_data_placeholder):
+        res = runner.invoke(
+            app,
+            [
+                "colab-launch",
+                "--model",
+                str(valid_model_path),
+                "--data",
+                str(bad_data),
+                "--dry-run",
+            ],
+        )
+        assert res.exit_code != 0
+
+    # 2. train (non-cpu-micro-smoke) blocks BEFORE probe_hardware & load_model_and_tokenizer
+    for bad_model in (bad_model_unverified_rev, bad_model_unverified_tmpl, bad_model_abbrev, bad_model_placeholder):
+        res = runner.invoke(
+            app,
+            [
+                "train",
+                "--model",
+                str(bad_model),
+                "--data",
+                str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+                "--stage",
+                str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            ],
+        )
+        assert res.exit_code != 0
+
+    for bad_data in (bad_data_unverified, bad_data_placeholder):
+        res = runner.invoke(
+            app,
+            [
+                "train",
+                "--model",
+                str(valid_model_path),
+                "--data",
+                str(bad_data),
+                "--stage",
+                str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            ],
+        )
+        assert res.exit_code != 0
+
+    # 3. prepare-data (without --fixture-dir) blocks BEFORE HF load_dataset
+    for bad_data in (bad_data_unverified, bad_data_placeholder):
+        res = runner.invoke(
+            app,
+            [
+                "prepare-data",
+                "--data",
+                str(bad_data),
+                "--stage",
+                str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+                "--output-dir",
+                str(tmp_path / "prep_blocked"),
+            ],
+        )
+        assert res.exit_code != 0
+
+    # 4. export (non-dry-run) blocks unverified model BEFORE probe_hardware / merge
+    for bad_model in (bad_model_unverified_rev, bad_model_unverified_tmpl, bad_model_abbrev, bad_model_placeholder):
+        res = runner.invoke(
+            app,
+            [
+                "export",
+                "--model",
+                str(bad_model),
+                "--export",
+                str(CONFIGS_DIR / "export" / "export_v1.yaml"),
+                "--base-model-dir",
+                str(tmp_path / "missing_base"),
+                "--adapter-dir",
+                str(tmp_path / "missing_adapter"),
+            ],
+        )
+        assert res.exit_code != 0
+
+    assert probe_calls == 0
+    assert backend_calls == 0
+    assert hf_calls == 0
+    assert merge_calls == 0
+    assert colab_subprocess_calls == 0
+
+
+def test_cli_offline_fixture_modes_tagged_and_functional(tmp_path: Path) -> None:
+    # prepare-data with --fixture-dir runs offline even if source revision_verified=False, tagged offline_fixture.
+    unverified_data_yaml = tmp_path / "fixture_data.yaml"
+    unverified_data_yaml.write_text(
+        (
+            'name: "fixture_mix"\n'
+            "min_thinking_ratio: 0.70\n"
+            "sources:\n"
+            '  - name: "swe_smith_trajectories"\n'
+            '    repo_id: "SWE-bench/SWE-smith-trajectories"\n'
+            f'    revision: "{"1" * 40}"\n'
+            "    revision_verified: false\n"
+            '    domain: "coding"\n'
+            '    group_key: "instance_id"\n'
+        ),
+        encoding="utf-8",
+    )
+    fixture_dir = tmp_path / "fixtures"
+    fixture_dir.mkdir()
+    fixture_rows = []
+    for i in range(10):
+        fixture_rows.append(
+            json.dumps(
+                {
+                    "instance_id": f"grp-{i}",
+                    "messages": [
+                        {"role": "user", "content": f"Fix bug {i}."},
+                        {
+                            "role": "assistant",
+                            "thinking": f"Inspect case {i}." if i < 8 else None,
+                            "content": f"Fixed bug {i}.",
+                        },
+                    ],
+                }
+            )
+        )
+    (fixture_dir / "swe_smith_trajectories.jsonl").write_text("\n".join(fixture_rows) + "\n", encoding="utf-8")
+
+    prep_out = tmp_path / "prepared_fixture"
+    prep_res = runner.invoke(
+        app,
+        [
+            "prepare-data",
+            "--data",
+            str(unverified_data_yaml),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--fixture-dir",
+            str(fixture_dir),
+            "--output-dir",
+            str(prep_out),
+        ],
+    )
+    assert prep_res.exit_code == 0, prep_res.output
+    prep_payload = json.loads(prep_res.output)
+    assert prep_payload["execution_mode"] == "offline_fixture"
+
+    # train --cpu-micro-smoke with --fixture-dir remains functional and tagged offline_fixture.
+    unverified_model = tmp_path / "unverified_model.yaml"
+    unverified_model.write_text(
+        (
+            'name: "offline_test_model"\n'
+            'repo_id: "Qwen/Qwen3.8-27B"\n'
+            f'revision: "{"1" * 40}"\n'
+            "revision_verified: false\n"
+            'template_source: "Qwen/Qwen3.8-27B:chat_template.jinja"\n'
+            f'template_sha256: "{"2" * 64}"\n'
+            "template_sha256_verified: false\n"
+            'backend: "unsloth"\n'
+        ),
+        encoding="utf-8",
+    )
+    train_res = runner.invoke(
+        app,
+        [
+            "train",
+            "--model",
+            str(unverified_model),
+            "--data",
+            str(unverified_data_yaml),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--fixture-dir",
+            str(fixture_dir),
+            "--work-dir",
+            str(tmp_path / "micro_work"),
+            "--cpu-micro-smoke",
+            "--micro-steps",
+            "1",
+        ],
+    )
+    assert train_res.exit_code == 0, train_res.output
+    train_payload = json.loads(train_res.output)
+    assert train_payload["execution_mode"] == "offline_fixture"
+    assert train_payload["verification_level"] == "cpu_micro_test"
 
 

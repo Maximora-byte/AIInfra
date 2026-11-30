@@ -10,10 +10,20 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 IMMUTABLE_SHA_RE = r"^[0-9a-f]{7,40}$"
+FULL_COMMIT_SHA_RE = r"^[0-9a-f]{40}$"
 _IMMUTABLE_SHA_PATTERN = re.compile(IMMUTABLE_SHA_RE)
+_FULL_COMMIT_SHA_PATTERN = re.compile(FULL_COMMIT_SHA_RE)
 _SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
 T = TypeVar("T", bound=BaseModel)
+
+
+class UnverifiedConfigError(ValueError):
+    """Raised when a live run or HF download uses unverified, abbreviated, or placeholder SHAs."""
+
+
+def _is_repeated_char_placeholder(value: str) -> bool:
+    return bool(value) and len(set(value)) == 1
 
 
 def _require_non_empty(value: str, field_name: str) -> str:
@@ -55,6 +65,7 @@ class ModelConfig(_StrictModel):
     revision_verified: bool = False
     template_source: str
     template_sha256: str
+    template_sha256_verified: bool = False
     backend: Literal["unsloth", "hf"] = "unsloth"
 
     @field_validator("name", "repo_id", "template_source")
@@ -390,3 +401,75 @@ def load_run_config(
             else None
         ),
     )
+
+
+def _collect_source_verification_errors(source: DataSourceSpec) -> list[str]:
+    if source.repo_id.startswith("local/"):
+        return []
+    errors: list[str] = []
+    if _FULL_COMMIT_SHA_PATTERN.fullmatch(source.revision) is None:
+        errors.append(
+            f"dataset {source.name!r} ({source.repo_id}) revision {source.revision!r} must be a full 40-char lowercase hex SHA"
+        )
+    elif _is_repeated_char_placeholder(source.revision):
+        errors.append(
+            f"dataset {source.name!r} ({source.repo_id}) revision {source.revision!r} is a repeated-character placeholder SHA"
+        )
+    if source.revision_verified is not True:
+        errors.append(
+            f"dataset {source.name!r} ({source.repo_id}) has revision_verified={source.revision_verified!r} (must be True)"
+        )
+    return errors
+
+
+def assert_source_verified_for_live_download(source: DataSourceSpec) -> None:
+    """Reject unverified, abbreviated, or placeholder revisions on non-local dataset sources."""
+    errors = _collect_source_verification_errors(source)
+    if errors:
+        raise UnverifiedConfigError(
+            "Refusing live dataset download with unverified config: " + "; ".join(errors)
+        )
+
+
+def assert_verified_for_live_run(
+    run_cfg: RunConfig,
+    *,
+    check_model: bool = True,
+    check_data: bool = True,
+) -> None:
+    """Block live GPU/download execution if model or non-local data pins are unverified/placeholder."""
+    errors: list[str] = []
+
+    if check_model:
+        model = run_cfg.model
+        if _FULL_COMMIT_SHA_PATTERN.fullmatch(model.revision) is None:
+            errors.append(
+                f"model {model.name!r} ({model.repo_id}) revision {model.revision!r} must be a full 40-char lowercase hex SHA"
+            )
+        elif _is_repeated_char_placeholder(model.revision):
+            errors.append(
+                f"model {model.name!r} ({model.repo_id}) revision {model.revision!r} is a repeated-character placeholder SHA"
+            )
+        if model.revision_verified is not True:
+            errors.append(
+                f"model {model.name!r} ({model.repo_id}) has revision_verified={model.revision_verified!r} (must be True)"
+            )
+        if _SHA256_PATTERN.fullmatch(model.template_sha256) is None or _is_repeated_char_placeholder(
+            model.template_sha256
+        ):
+            errors.append(
+                f"model {model.name!r} ({model.repo_id}) template_sha256 {model.template_sha256!r} is a placeholder or invalid digest"
+            )
+        if model.template_sha256_verified is not True:
+            errors.append(
+                f"model {model.name!r} ({model.repo_id}) has template_sha256_verified={model.template_sha256_verified!r} (must be True)"
+            )
+
+    if check_data:
+        for source in run_cfg.data.sources:
+            errors.extend(_collect_source_verification_errors(source))
+
+    if errors:
+        raise UnverifiedConfigError(
+            "Refusing live run with unverified/placeholder configuration: " + "; ".join(errors)
+        )

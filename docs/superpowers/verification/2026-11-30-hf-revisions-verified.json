@@ -1,0 +1,155 @@
+{
+  "verified_date": "2026-11-30",
+  "verification_source": "Live Hugging Face Hub API & PyPI JSON API queries",
+  "models": {
+    "Qwen/Qwen3.8-27B": {
+      "config_file": "configs/models/qwen38_27b_official.yaml",
+      "head_sha": "37561816e66b5b9153b1b64c10968c18c1e6f4a0",
+      "verified_revision": "f8da4afee6ecfe80f98795d2685d1569a5a74a57",
+      "revision_verified": true,
+      "template_url": "https://huggingface.co/Qwen/Qwen3.8-27B/raw/f8da4afee6ecfe80f98795d2685d1569a5a74a57/chat_template.jinja",
+      "template_bytes": 8952,
+      "template_sha256": "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
+      "template_sha256_verified": true,
+      "has_function_tag": true,
+      "has_reasoning_content": true
+    },
+    "huihui-ai/Huihui-Qwen3.8-27B-abliterated": {
+      "config_file": "configs/models/qwen38_27b_huihui.yaml",
+      "head_sha": "739e3c5b89849f6c238ce1e5b70008612ae42cdd",
+      "verified_revision": "739e3c5b89849f6c238ce1e5b70008612ae42cdd",
+      "revision_verified": true,
+      "template_url": "https://huggingface.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated/raw/739e3c5b89849f6c238ce1e5b70008612ae42cdd/chat_template.jinja",
+      "template_bytes": 8952,
+      "template_sha256": "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
+      "template_sha256_verified": true,
+      "has_function_tag": true,
+      "has_reasoning_content": true
+    }
+  },
+  "datasets": {
+    "enabled_v1": {
+      "trendmicro-ailab/Primus-Reasoning": {
+        "name": "primus_reasoning",
+        "domain": "security_code",
+        "usage": "train",
+        "revision": "9706c39afcb1649e2212498edba59e901e1535f9",
+        "revision_verified": true,
+        "gated": "auto",
+        "note": "Free auto-accept gated dataset on HF requiring read-only token (not write token)."
+      },
+      "SWE-bench/SWE-smith-trajectories": {
+        "name": "swe_smith_trajectories",
+        "domain": "coding",
+        "usage": "train",
+        "revision": "08e109b4a59eaeebf80e4675cd125d42e7ac99a4",
+        "revision_verified": true,
+        "gated": false
+      },
+      "Agent-Ark/Toucan-1.5M": {
+        "name": "toucan_1_5m",
+        "domain": "agent_tool",
+        "usage": "train",
+        "revision": "0df3cf37f2abefb380370cfb02eabea2a35ae782",
+        "revision_verified": true,
+        "gated": false
+      },
+      "open-thoughts/OpenThoughts-114k": {
+        "name": "openthoughts_114k",
+        "domain": "reasoning_anchor",
+        "usage": "train",
+        "revision": "bd093c3994fd54d2390985b66988ddf282a55eb6",
+        "revision_verified": true,
+        "gated": false
+      }
+    },
+    "reference": {
+      "trendmicro-ailab/Primus-Instruct": {
+        "repo_id": "trendmicro-ailab/Primus-Instruct",
+        "revision": "9c8b1dcaa93b3d916e1615b72329b4d25fee39af",
+        "gated": "auto"
+      },
+      "collinear-ai/cwe-bench": {
+        "repo_id": "collinear-ai/cwe-bench",
+        "revision": "c72f8647f649aca1a00a7ec61c097202fb95d517",
+        "gated": "auto"
+      },
+      "SWE-bench/SWE-smith": {
+        "repo_id": "SWE-bench/SWE-smith",
+        "revision": "ea6d7173829c7ec8fa16c22055699ff2e9188091",
+        "gated": false
+      },
+      "nvidia/OpenCodeReasoning-2": {
+        "repo_id": "nvidia/OpenCodeReasoning-2",
+        "revision": "eadf535931451525f3e5621d0f960c240bc62fd9",
+        "gated": false
+      }
+    }
+  },
+  "colab_train_pins": {
+    "config_file": "configs/env/colab_train_pins.yaml",
+    "python_version": "3.12",
+    "packages": {
+      "torch": {
+        "spec": "==2.14.1",
+        "pypi_verified": true,
+        "latest_on_pypi": "2.15.0"
+      },
+      "unsloth": {
+        "spec": "==2026.11.12",
+        "pypi_verified": true,
+        "latest_on_pypi": "2026.11.12"
+      },
+      "unsloth_zoo": {
+        "spec": "==2026.11.12",
+        "pypi_verified": true,
+        "latest_on_pypi": "2026.11.12"
+      },
+      "transformers": {
+        "spec": "==5.17.0",
+        "pypi_verified": true,
+        "latest_on_pypi": "5.24.1"
+      },
+      "trl": {
+        "spec": "==1.15.0",
+        "pypi_verified": true,
+        "latest_on_pypi": "1.19.0"
+      },
+      "peft": {
+        "spec": "==0.22.0",
+        "pypi_verified": true,
+        "latest_on_pypi": "0.22.0"
+      },
+      "accelerate": {
+        "spec": "==1.16.0",
+        "pypi_verified": true,
+        "latest_on_pypi": "1.16.0"
+      },
+      "datasets": {
+        "spec": "==4.8.5",
+        "pypi_verified": true,
+        "latest_on_pypi": "5.2.0"
+      },
+      "typer": {
+        "spec": "==0.29.3",
+        "pypi_verified": true,
+        "latest_on_pypi": "0.29.3"
+      },
+      "pydantic": {
+        "spec": "==2.14.4",
+        "pypi_verified": true,
+        "latest_on_pypi": "2.14.4"
+      },
+      "pyyaml": {
+        "spec": "==6.0.4",
+        "pypi_verified": true,
+        "latest_on_pypi": "6.0.4"
+      },
+      "pillow": {
+        "spec": "==13.0.0",
+        "pypi_verified": true,
+        "latest_on_pypi": "13.0.0"
+      }
+    }
+  }
+}

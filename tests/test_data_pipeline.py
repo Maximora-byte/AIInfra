@@ -6,7 +6,12 @@ from pathlib import Path
 
 import pytest
 
-from aiinfra.config_schema import DataMixConfig, DataSourceSpec, load_yaml_model
+from aiinfra.config_schema import (
+    DataMixConfig,
+    DataSourceSpec,
+    UnverifiedConfigError,
+    load_yaml_model,
+)
 from aiinfra.data_pipeline import (
     CanonicalSample,
     ChatMessage,
@@ -709,20 +714,80 @@ def test_load_source_samples_hf_lazy_import_uses_pinned_revision(
     monkeypatch.setitem(sys.modules, "datasets", fake_datasets_mod)
 
     src = DataSourceSpec(
-        name="swe_smith",
-        repo_id="SWE-bench/SWE-smith",
-        revision="2222222222222222222222222222222222222222",
+        name="swe_smith_trajectories",
+        repo_id="SWE-bench/SWE-smith-trajectories",
+        revision="08e109b4a59eaeebf80e4675cd125d42e7ac99a4",
+        revision_verified=True,
         domain="coding",
-        group_key="repo",
+        group_key="instance_id",
         max_samples=1,
     )
     loaded = load_source_samples(src, fixture_dir=None)
     assert captured == {
-        "repo_id": "SWE-bench/SWE-smith",
+        "repo_id": "SWE-bench/SWE-smith-trajectories",
         "split": "train",
-        "revision": "2222222222222222222222222222222222222222",
+        "revision": "08e109b4a59eaeebf80e4675cd125d42e7ac99a4",
     }
     assert len(loaded) == 1
     assert loaded[0].group_id == "org/repo-pinned"
-    assert loaded[0].source_revision == "2222222222222222222222222222222222222222"
+    assert loaded[0].source_revision == "08e109b4a59eaeebf80e4675cd125d42e7ac99a4"
+
+
+def test_load_source_samples_blocks_unverified_or_placeholder_revisions_before_hf_download(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    calls = 0
+
+    def _forbidden_load_dataset(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise AssertionError("load_dataset must not be called for unverified sources")
+
+    fake_datasets_mod = types.ModuleType("datasets")
+    fake_datasets_mod.load_dataset = _forbidden_load_dataset  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "datasets", fake_datasets_mod)
+
+    for bad_src in [
+        DataSourceSpec(
+            name="unverified",
+            repo_id="org/dataset",
+            revision="08e109b4a59eaeebf80e4675cd125d42e7ac99a4",
+            revision_verified=False,
+            domain="coding",
+        ),
+        DataSourceSpec(
+            name="abbreviated",
+            repo_id="org/dataset",
+            revision="08e109b",
+            revision_verified=True,
+            domain="coding",
+        ),
+        DataSourceSpec(
+            name="placeholder",
+            repo_id="org/dataset",
+            revision="1" * 40,
+            revision_verified=True,
+            domain="coding",
+        ),
+    ]:
+        with pytest.raises(UnverifiedConfigError):
+            load_source_samples(bad_src, fixture_dir=None)
+
+    assert calls == 0
+
+    # local/* smoke source still runs offline without calling load_dataset
+    local_src = DataSourceSpec(
+        name="smoke_coding",
+        repo_id="local/smoke-coding",
+        revision="bbbbbbb222222222222222222222222222222222",
+        revision_verified=False,
+        domain="coding",
+        max_samples=2,
+    )
+    local_samples = load_source_samples(local_src, fixture_dir=None)
+    assert len(local_samples) == 2
+    assert calls == 0
 

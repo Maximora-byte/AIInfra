@@ -7,10 +7,11 @@ import os
 import random
 import shutil
 import struct
+import sys
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import torch.nn as nn
@@ -82,6 +83,7 @@ class SftRunResult(BaseModel):
     manifest_path: str
     resumed_from: str | None = None
     verification_level: str
+    execution_mode: Literal["live", "offline_fixture"] = "live"
 
 
 def _save_safetensors_file(tensors: dict[str, torch.Tensor], path: Path) -> None:
@@ -588,6 +590,26 @@ class _PreTokenizedTorchDataset(torch.utils.data.Dataset[dict[str, list[int]]]):
         return self._records[idx]
 
 
+def _build_pretokenized_sft_dataset(examples: Sequence[TokenizedExample]) -> Any:
+    """Build a HuggingFace `datasets.Dataset` (required by trl.SFTTrainer) or torch fallback."""
+    transformers_mod = sys.modules.get("transformers")
+    if transformers_mod is not None and not hasattr(transformers_mod, "PreTrainedTokenizerBase"):
+        return _PreTokenizedTorchDataset(examples)
+    records = [
+        {
+            "input_ids": list(ex.input_ids),
+            "attention_mask": list(ex.attention_mask),
+            "labels": list(ex.labels),
+        }
+        for ex in examples
+    ]
+    try:
+        from datasets import Dataset  # type: ignore[import-not-found]
+    except ImportError:
+        return _PreTokenizedTorchDataset(examples)
+    return Dataset.from_list(records)
+
+
 def run_sft(
     config: RunConfig,
     train_examples: list[TokenizedExample],
@@ -598,6 +620,7 @@ def run_sft(
     on_checkpoint_saved: Callable[[Path, int], None] | None = None,
     backend: TrainingBackend | None = None,
     dataset_manifest_sha256: str | None = None,
+    stop_at_step: int | None = None,
 ) -> SftRunResult:
     """Execute resumable SFT via TRL SFTTrainer using ONLY pre-tokenized examples + collator."""
     _validate_sft_stage_config(config)
@@ -646,6 +669,9 @@ def run_sft(
                 on_checkpoint_saved(ckpt_dir, step)
             return control
 
+    if stop_at_step is not None and stop_at_step <= 0:
+        raise ValueError(f"stop_at_step must be > 0, got {stop_at_step}")
+
     sft_config = SFTConfig(
         output_dir=str(checkpoints_root),
         per_device_train_batch_size=config.stage.per_device_train_batch_size,
@@ -660,21 +686,35 @@ def run_sft(
         max_length=config.stage.max_seq_length,
         dataset_kwargs={"skip_prepare_dataset": True},
         bf16=(config.hardware.precision == "bf16" and torch.cuda.is_available()),
+        dataloader_pin_memory=torch.cuda.is_available(),
         seed=config.data.seed,
         logging_steps=1,
         report_to="none",
     )
 
+    callbacks: list[Any] = [_PostCheckpointCallback()]
+    if stop_at_step is not None:
+
+        class _StopAtStepCallback(TrainerCallback):
+            def on_step_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+                del args, kwargs
+                if int(state.global_step) >= stop_at_step:
+                    control.should_save = True
+                    control.should_training_stop = True
+                return control
+
+        callbacks.append(_StopAtStepCallback())
+
     trainer_kwargs: dict[str, Any] = {
         "model": peft_model,
         "args": sft_config,
-        "train_dataset": _PreTokenizedTorchDataset(validated_train),
+        "train_dataset": _build_pretokenized_sft_dataset(validated_train),
         "data_collator": collator,
         "processing_class": text_tokenizer,
-        "callbacks": [_PostCheckpointCallback()],
+        "callbacks": callbacks,
     }
     if validated_eval:
-        trainer_kwargs["eval_dataset"] = _PreTokenizedTorchDataset(validated_eval)
+        trainer_kwargs["eval_dataset"] = _build_pretokenized_sft_dataset(validated_eval)
 
     trainer = SFTTrainer(**trainer_kwargs)
     train_output = trainer.train(

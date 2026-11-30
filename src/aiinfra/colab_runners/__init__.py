@@ -5,6 +5,7 @@ from aiinfra.colab_runners.cli_launcher import (
     SUPPORTED_COLAB_GPUS,
     build_colab_cli_commands,
     build_remote_exec_stdin,
+    load_colab_pip_install_specs,
     normalize_colab_gpu,
 )
 from aiinfra.colab_runners.drive_sync import (
@@ -44,6 +45,7 @@ __all__ = [
     "build_colab_notebook_dict",
     "build_remote_exec_stdin",
     "generate_colab_notebook",
+    "load_colab_pip_install_specs",
     "normalize_colab_gpu",
     "probe_hardware",
     "resolve_and_verify_checkpoint",

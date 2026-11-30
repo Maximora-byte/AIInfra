@@ -10,11 +10,12 @@ Reproducible infrastructure for fine-tuning, checkpoint-resuming, sandbox-evalua
 ## Architecture & Key Safeguards
 
 - **Locked Local Environment vs. Pinned Colab Stack**:
-  - Local development/testing uses `uv.lock` (`uv sync --locked --extra dev`, CPU PyTorch + Pydantic v2 + PyYAML + Typer + Pillow + pytest).
-  - Colab CUDA dependencies (`torch`, `unsloth`, `unsloth_zoo`, `transformers`, `trl`, `peft`, `accelerate`, `datasets`, plus CLI runtime pins `typer`, `pydantic`, `pyyaml`, `pillow`) are pinned separately in `configs/env/colab_train_pins.yaml`.
-- **Immutable Pins & Strict Schemas (`src/aiinfra/config_schema.py`)**:
-  - Model and dataset `revision` values must match `^[0-9a-f]{7,40}$` (rejecting mutable refs such as `main`, `master`, `HEAD`, `latest`).
-  - Pending online SHA/template resolutions carry explicit `revision_verified: false` flags.
+  - Local development/testing uses `uv.lock` (`uv sync --locked --extra dev`): CPU PyTorch (`pytorch-cpu` index with `explicit = true`) is strictly isolated to `extra = "dev"` via `[tool.uv] conflicts = [[{ extra = "dev" }, { extra = "train" }]]`, alongside Pydantic v2, PyYAML, Typer, Pillow, pytest, and `transformers`/`trl`/`peft`/`accelerate`/`datasets`/`safetensors` for real `SFTTrainer` CPU integration testing.
+  - Colab CUDA dependencies (`torch==2.14.1`, `unsloth`, `unsloth_zoo`, `transformers`, `trl`, `peft`, `accelerate`, `datasets`, plus CLI runtime pins `typer`, `pydantic`, `pyyaml`, `pillow`) are pinned separately in `configs/env/colab_train_pins.yaml` and consumed verbatim by both `notebooks/colab_runner.ipynb` and `aiinfra colab-launch` (`colab install`, with zero `pytorch-cpu` or `--extra dev` references).
+- **Immutable Pins, Live-Run Blocking Gates & Verified SHAs (`src/aiinfra/config_schema.py`)**:
+  - Model and dataset `revision` values must match `^[0-9a-f]{7,40}$` at schema parse time (rejecting mutable refs such as `main`, `master`, `HEAD`, `latest`).
+  - Live execution entry points (`colab-launch`, `train` without `--cpu-micro-smoke`, `prepare-data` without `--fixture-dir`, `export` without `--dry-run-preflight`, and HF `load_dataset`) call `assert_verified_for_live_run` / `assert_source_verified_for_live_download` **before** GPU allocation or downloads, requiring full 40-char SHAs (`^[0-9a-f]{40}$`), rejecting repeated-character placeholder digests, and requiring `revision_verified: true` (plus `template_sha256_verified: true` on models). Offline fixture modes (`--cpu-micro-smoke`, `--fixture-dir`, `local/*`) are explicitly tagged `execution_mode: "offline_fixture"`.
+  - Online-verified 40-char HF commit SHAs, raw `chat_template.jinja` SHA-256 (`c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041`, `8952` bytes), and PyPI package pins are backfilled in `configs/models/*.yaml`, `configs/data/sft_v1_mix.yaml`, and `configs/data/sft_short_compare.yaml`, and recorded in `docs/superpowers/verification/2026-11-30-hf-revisions-verified.json` (with `trendmicro-ailab/Primus-Reasoning` marked `gated: "auto"`, requiring a read-only HF token).
 - **Data Pipeline (`src/aiinfra/data_pipeline/`)**:
   - Canonical `CanonicalSample` schema with `group_id` isolation, whitespace-only exact deduplication (preserving numeric/CWE/version variants), active cross-split leakage detection, over-length drop accounting (`> 30%` warning threshold, never silent truncation), and `thinking_ratio >= 0.70` gating.
 - **Real Qwen3.8 Wire Format (`src/aiinfra/templates/`)**:
@@ -55,7 +56,7 @@ uv run --frozen python -m aiinfra --help
 | `restore` | Resolve and re-verify the latest compatible Drive checkpoint (with fallback to earlier valid snapshots; exits non-zero on missing/mismatch when `--require` is set). |
 | `eval` | Run 3-tier evaluation writing `eval_report.json` / `eval_report.md` (with `not_run` isolation), or fair short-compare selection (`--compare-official` + `--compare-huihui`). |
 | `export` | Run `check_export_resources` first, then multimodal BF16 LoRA merge + GGUF/`mmproj` conversion (or `--dry-run-preflight` for weight-free resource estimation). |
-| `colab-launch` | Emit (default `--dry-run`) or execute (`--execute`) single-shot `google-colab-cli v0.8.0` commands (`new` -> `drivemount` -> `exec`, `max_retries=0`). |
+| `colab-launch` | Emit (default `--dry-run`) or execute (`--execute`) single-shot `google-colab-cli v0.8.0` commands (`new` -> `drivemount` -> `install` -> `exec`, `max_retries=0`) after verifying live pins. |
 | `generate-notebook` | Deterministically regenerate `notebooks/colab_runner.ipynb` or verify parity with `--check`. |
 
 ---
@@ -74,22 +75,21 @@ uv run --frozen aiinfra generate-notebook --check
 ```
 
 Covers:
-- Strict Pydantic v2 validation across all 19 shipped YAML profiles (`tests/test_config_schema.py`).
-- Exact dedup, cross-split leakage detection, group split isolation, over-length drop accounting, and `thinking_ratio >= 0.70` (`tests/test_data_pipeline.py`).
+- Strict Pydantic v2 validation across all 19 shipped YAML profiles, live-run unverified/placeholder SHA blocking, and online verification record parity (`tests/test_config_schema.py`).
+- Exact dedup, cross-split leakage detection, group split isolation, over-length drop accounting, `thinking_ratio >= 0.70`, and HF download unverified-SHA blocking (`tests/test_data_pipeline.py`).
 - Qwen3.8 XML `<tool_call>` serialization/parsing, `thinking` -> `reasoning_content`, golden fixture verification, assistant-only loss masks, and `PreTokenizedSFTCollator` handoff (`tests/test_templates.py`).
 - Language-only LoRA discovery/regex excluding vision/embed/lm_head/`conv1d`, DeltaNet layer coverage checks, `UnslothBackend` kwargs, `HuggingFaceBackend` `NotImplementedError`, and honest `dpo`/`grpo` skeletons (`tests/test_training.py`).
-- Hardware/RAM/temp-disk/Drive space guards, immutable Git commit checkout, adapter-only Drive snapshot corruption/fallback recovery, single-shot `colab-cli` command generation, and notebook drift parity (`tests/test_colab_runners.py`).
+- Hardware/RAM/temp-disk/Drive space guards, immutable Git commit checkout, adapter-only Drive snapshot corruption/fallback recovery, single-shot `colab-cli` command generation with CUDA pin installation, CPU-Torch vs. Colab-CUDA isolation, and notebook drift parity (`tests/test_colab_runners.py`).
 - Multi-turn XML agent error-recovery loop, budget limits, Docker CLI hardening/env stripping, gated external judge, fair `select_winning_base`, 3-tier `not_run` reporting, and 15-task + 3-PNG asset integrity (`tests/test_evaluation.py`).
 - Stage-aware export resource preflight (`120 GB` vs `206 GB` temp disk), multimodal shard/visual tensor verification, `UnsupportedExportError` limitation logging, and mock-vs-real-load smoke gating (`tests/test_export.py`).
-- Unified CLI 9-subcommand E2E workflows (`tests/test_cli_e2e.py`).
+- Unified CLI 9-subcommand E2E workflows, live unverified-config blocking before GPU/download calls, and tagged offline fixture execution (`tests/test_cli_e2e.py`).
 
-### 2. Local CPU Micro-Training & WSL2 Docker Integration Verification
+### 2. Local CPU Micro-Training, Real `SFTTrainer` CPU Resume & Docker Sandbox Verification
 
-- **Local CPU Micro-Training (`tests/test_training.py`, `tests/test_task3_4_integration.py`, `tests/test_cli_e2e.py`)**:
-  - **Verified locally on CPU PyTorch**: end-to-end `smoke_local` build -> `OfflineQwen38Processor` unwrap -> 6-rule validation -> `PreTokenizedSFTCollator` batch tensors -> miniature hybrid Qwen3.8 model (frozen `visual.*` + trainable DeltaNet/Attn/MLP LoRA) -> 4-step continuous vs. 2-step interrupted + Drive-synced resume equivalence (exact LR, loss, weights, and AdamW `exp_avg`/`exp_avg_sq` state parity), plus `aiinfra train --cpu-micro-smoke`.
+- **Local CPU Micro-Training & Real `trl.SFTTrainer` CPU Integration (`tests/test_training.py`, `tests/test_task3_4_integration.py`, `tests/test_sft_trainer_cpu_integration.py`, `tests/test_cli_e2e.py`)**:
+  - **Verified locally on CPU PyTorch**: both `run_cpu_micro_sft` AND production `run_sft(...)` running real `trl.SFTTrainer` + `transformers.Trainer` + `peft.get_peft_model` + `PreTokenizedSFTCollator` on an in-memory miniature `Qwen2ForCausalLM` (`vocab_size=320`) with a DeltaNet projection hook -> 2-step `checkpoint-2` -> `_PostCheckpointCallback` -> `verify_adapter_only_checkpoint` & Drive sync -> `resume_from` step-4 completion -> bit-exact continuous 4-step vs. 2+2 interrupted-resume parity across adapter weights, optimizer state, and `log_history`.
 - **WSL2 Docker Sandbox Integration (`tests/test_docker_integration.py`)**:
-  - Test collects cleanly (`uv run --frozen pytest tests/test_docker_integration.py --collect-only -q`).
-  - **Live Docker execution status on current Windows host**: **pending / not run** while Docker Desktop (`dockerDesktopLinuxEngine`) daemon is stopped locally. Once Docker Desktop (WSL2 backend) is running, verify with:
+  - **Verified passing locally against Docker Desktop (WSL2 backend)** in `docs/superpowers/verification/2026-11-30-docker-integration.log` (`1 passed in 15.74s`: `--network=none`, `--read-only`, `--cap-drop=ALL`, real pytest broken->fixed patch cycle, outbound socket denial, and timeout container cleanup). Re-verify whenever Docker Desktop is running with:
 
 ```bash
 uv run --frozen pytest tests/test_docker_integration.py -m docker -v
@@ -97,10 +97,11 @@ uv run --frozen pytest tests/test_docker_integration.py -m docker -v
 
 ### 3. Pending Colab GPU & Local RTX 5070 Ti 27B GGUF Empirical Runs
 
-All empirical runs requiring real 27B weights, Colab GPUs, online Hugging Face Hub resolution, or local `llama.cpp` inference remain **pending** and are NOT verified by offline/mock tests:
+All empirical runs requiring real 27B weights, Colab GPUs, authenticated HF dataset downloads, or local `llama.cpp` inference remain **pending** and are NOT verified by offline/CPU/Docker tests:
 
-1. **Online SHA & Chat Template Verification**:
-   - Resolve verified 40-char commit SHAs and actual `chat_template.jinja` SHA-256 digests for `huihui-ai/Huihui-Qwen3.8-27B-abliterated` (`configs/models/qwen38_27b_huihui.yaml`), `Qwen/Qwen3.8-27B` `template_sha256` (`configs/models/qwen38_27b_official.yaml`), and datasets in `configs/data/sft_short_compare.yaml` & `configs/data/sft_v1_mix.yaml`.
+1. **Online SHA Verification Completed; Live 27B & Gated Dataset Downloads Pending**:
+   - Online 40-char SHAs, raw `chat_template.jinja` SHA-256 digests (`8952` bytes), and all 12 PyPI pins in `configs/env/colab_train_pins.yaml` are verified and recorded in `docs/superpowers/verification/2026-11-30-hf-revisions-verified.json`.
+   - Live Colab downloads of the 27B weights and `trendmicro-ailab/Primus-Reasoning` (`gated: "auto"`, requiring a read-only HF token) remain pending live Colab execution.
 2. **Colab GPU Smoke & Fair Short-SFT Comparison (`notebooks/colab_runner.ipynb`)**:
    - Primary entry point: open `notebooks/colab_runner.ipynb` in Colab Web UI, set an immutable `GIT_COMMIT`, select hardware YAML (`configs/hardware/g4_96gb_bf16.yaml` for BF16 or `configs/hardware/a100_40gb_qlora.yaml` for experimental 4-bit QLoRA), mount Google Drive, and run `preflight` -> `sft_smoke` -> `sft_short_compare` for both Official and Huihui models, then run `aiinfra eval --compare-official ... --compare-huihui ...` to generate `selection_decision.json`.
    - Secondary CLI launcher (single-shot `max_retries=0`):

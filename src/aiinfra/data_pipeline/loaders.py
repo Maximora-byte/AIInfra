@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from aiinfra.config_schema import DataSourceSpec
+from aiinfra.config_schema import DataSourceSpec, assert_source_verified_for_live_download
 from aiinfra.data_pipeline.schema import CanonicalSample, ChatMessage, ToolCall
 
 _THINK_BLOCK_RE = re.compile(r"<think>\s*(.*?)\s*</think>", re.DOTALL)
@@ -399,6 +399,7 @@ def _normalize_raw_record(
 
 def _fetch_hf_rows(source: DataSourceSpec) -> list[dict[str, Any]]:
     """Lazily import `datasets` and fetch rows pinned to `source.revision`."""
+    assert_source_verified_for_live_download(source)
     try:
         from datasets import load_dataset
     except ImportError as exc:  # pragma: no cover - optional train extra
@@ -451,6 +452,7 @@ def load_source_samples(
             return smoke_samples[: source.max_samples]
         return smoke_samples
 
+    assert_source_verified_for_live_download(source)
     hf_rows = _fetch_hf_rows(source)
     return [
         _normalize_raw_record(row, source=source, index=idx)

@@ -4,6 +4,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,6 +23,7 @@ from aiinfra.colab_runners import (
     build_colab_cli_commands,
     build_colab_notebook_dict,
     generate_colab_notebook,
+    load_colab_pip_install_specs,
     probe_hardware,
     resolve_and_verify_checkpoint,
     sync_checkpoint_to_drive,
@@ -663,3 +665,75 @@ def test_real_sft_checkpoint_roundtrip_via_drive_sync_and_stale_pointer_recovery
     state = load_full_checkpoint(resolved, restored_model, restored_opt, restored_sched)
     assert state["global_step"] == 20
     assert torch.allclose(restored_model.weight, model.weight * 2.0)
+
+
+def test_cpu_torch_strictly_isolated_to_dev_and_colab_paths_consume_cuda_pins_verbatim(
+    tmp_path: Path,
+) -> None:
+    pyproject_data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+
+    # 1. pyproject.toml marks pytorch-cpu explicit=true, scopes torch CPU index strictly to extra="dev",
+    # and declares dev/train conflict.
+    uv_indexes = pyproject_data["tool"]["uv"]["index"]
+    cpu_indexes = [idx for idx in uv_indexes if idx.get("name") == "pytorch-cpu"]
+    assert len(cpu_indexes) == 1
+    assert cpu_indexes[0]["url"] == "https://download.pytorch.org/whl/cpu"
+    assert cpu_indexes[0]["explicit"] is True
+
+    torch_sources = pyproject_data["tool"]["uv"]["sources"]["torch"]
+    assert torch_sources == [{"index": "pytorch-cpu", "extra": "dev"}]
+
+    conflicts = pyproject_data["tool"]["uv"]["conflicts"]
+    assert [{"extra": "dev"}, {"extra": "train"}] in conflicts
+
+    # 2. Neither notebook_gen.py, colab_runner.ipynb, cli_launcher.py, nor colab_train_pins.yaml
+    # contains pytorch-cpu, download.pytorch.org/whl/cpu, or --extra dev.
+    colab_files = [
+        REPO_ROOT / "src" / "aiinfra" / "colab_runners" / "notebook_gen.py",
+        COMMITTED_NOTEBOOK,
+        REPO_ROOT / "src" / "aiinfra" / "colab_runners" / "cli_launcher.py",
+        CONFIGS_DIR / "env" / "colab_train_pins.yaml",
+    ]
+    forbidden_substrings = (
+        "pytorch" "-cpu",
+        "download.pytorch.org/" "whl/cpu",
+        "--extra" " dev",
+        "--extra=" "dev",
+    )
+    for path in colab_files:
+        text = path.read_text(encoding="utf-8").lower()
+        for forbidden in forbidden_substrings:
+            assert forbidden not in text, f"{path} must not reference {forbidden!r}"
+
+    # 3. Both notebook_gen.py and colab-launch / build_colab_cli_commands consume colab_train_pins.yaml verbatim.
+    pins_path = CONFIGS_DIR / "env" / "colab_train_pins.yaml"
+    expected_specs = load_colab_pip_install_specs(pins_path)
+    assert len(expected_specs) == 12
+    assert "torch==2.14.1" in expected_specs
+    assert "unsloth==2026.11.12" in expected_specs
+
+    cmds_with_pins = build_colab_cli_commands(
+        gpu="G4",
+        session="qwen38-pins",
+        drive_mount_path="/content/drive",
+        remote_python_cmd="python -m aiinfra.cli train",
+        pins_path=pins_path,
+    )
+    assert len(cmds_with_pins) == 4
+    assert cmds_with_pins[2] == ["colab", "install", "-s", "qwen38-pins", *expected_specs]
+    assert cmds_with_pins[3][:4] == ["colab", "exec", "-s", "qwen38-pins"]
+
+    nb_dict = build_colab_notebook_dict()
+    cell3_src = "".join(nb_dict["cells"][3]["source"])
+    assert "colab_train_pins.yaml" in cell3_src
+    assert 'pinned_specs = [f"{pkg}{spec}" for pkg, spec in pins["packages"].items()]' in cell3_src
+    assert '"--no-deps", "-e", str(repo_dir)' in cell3_src
+
+    # Verify load_colab_pip_install_specs rejects CPU torch specs if injected into a pins YAML.
+    bad_pins = tmp_path / "bad_pins.yaml"
+    bad_pins.write_text(
+        'python_version: "3.12"\npackages:\n  torch: "==2.15.0+cpu"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="CPU"):
+        load_colab_pip_install_specs(bad_pins)
