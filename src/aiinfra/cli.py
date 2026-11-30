@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 import torch.nn as nn
@@ -1613,12 +1613,118 @@ def _read_positive_int(mapping: Mapping[str, Any], keys: Sequence[str]) -> int |
     return None
 
 
+class VerifiedCheckpointResolution(NamedTuple):
+    """Single identity-verified checkpoint resolved for both adapter loading and telemetry reading."""
+
+    checkpoint_dir: Path
+    step: int
+    trainer_state: dict[str, Any]
+    source: str
+    config_sha256: str
+    dataset_sha256: str
+
+
+def _load_verified_run_manifest(
+    work_dir: Path,
+    *,
+    expected_base_revision: str,
+    expected_config_sha256: str,
+    expected_dataset_sha256: str,
+) -> RunManifest | None:
+    for expected_val in (
+        expected_base_revision,
+        expected_config_sha256,
+        expected_dataset_sha256,
+    ):
+        if not isinstance(expected_val, str) or not expected_val.strip():
+            return None
+    run_manifest_path = work_dir / "run_manifest.json"
+    if not run_manifest_path.is_file():
+        return None
+    try:
+        recorded = RunManifest.model_validate_json(
+            run_manifest_path.read_text(encoding="utf-8")
+        )
+    except Exception:
+        return None
+    if (
+        recorded.model_revision != expected_base_revision
+        or recorded.resolved_config_sha256 != expected_config_sha256
+        or not recorded.dataset_manifest_sha256
+        or recorded.dataset_manifest_sha256 != expected_dataset_sha256
+    ):
+        return None
+    return recorded
+
+
+def _resolve_expected_identity_hashes(
+    run_cfg: RunConfig,
+    *,
+    work_dir: Path,
+    data_dir: Path | None,
+    dataset_manifest: Path | None,
+    dataset_sha256: str | None,
+) -> tuple[str, str] | None:
+    cfg_sha = _compute_config_sha256(run_cfg)
+    try:
+        ds_sha = _resolve_dataset_sha256(
+            run_cfg,
+            dataset_manifest_path=dataset_manifest,
+            explicit_sha256=dataset_sha256,
+            data_dir=data_dir,
+            work_dir=work_dir,
+        )
+    except FileNotFoundError:
+        return None
+    if (
+        dataset_sha256 is None
+        and dataset_manifest is None
+        and data_dir is None
+        and not (work_dir / "prepared_data" / "train.jsonl").is_file()
+    ):
+        run_manifest_path = work_dir / "run_manifest.json"
+        if run_manifest_path.is_file():
+            try:
+                recorded_manifest = RunManifest.model_validate_json(
+                    run_manifest_path.read_text(encoding="utf-8")
+                )
+                if (
+                    recorded_manifest.resolved_config_sha256 == cfg_sha
+                    and recorded_manifest.model_revision == run_cfg.model.revision
+                    and recorded_manifest.dataset_manifest_sha256
+                ):
+                    ds_sha = recorded_manifest.dataset_manifest_sha256
+            except Exception:
+                pass
+    return cfg_sha, ds_sha
+
+
 def _find_latest_verified_local_checkpoint(
     checkpoints_root: Path,
     expected_base_revision: str,
+    expected_config_sha256: str,
+    expected_dataset_sha256: str,
+    *,
+    work_dir: Path | None = None,
 ) -> tuple[int, Path, dict[str, Any]] | None:
+    for expected_val in (
+        expected_base_revision,
+        expected_config_sha256,
+        expected_dataset_sha256,
+    ):
+        if not isinstance(expected_val, str) or not expected_val.strip():
+            return None
     if not checkpoints_root.is_dir():
         return None
+
+    resolved_work_dir = work_dir if work_dir is not None else checkpoints_root.parent
+    verified_run_manifest = _load_verified_run_manifest(
+        resolved_work_dir,
+        expected_base_revision=expected_base_revision,
+        expected_config_sha256=expected_config_sha256,
+        expected_dataset_sha256=expected_dataset_sha256,
+    )
+
     candidates: list[tuple[int, Path]] = []
     for entry in checkpoints_root.iterdir():
         if not entry.is_dir():
@@ -1647,57 +1753,87 @@ def _find_latest_verified_local_checkpoint(
             and trainer_state["base_revision"] != expected_base_revision
         ):
             continue
+        if (
+            "config_sha256" in trainer_state
+            and trainer_state["config_sha256"] != expected_config_sha256
+        ):
+            continue
+        if (
+            "dataset_sha256" in trainer_state
+            and trainer_state["dataset_sha256"] != expected_dataset_sha256
+        ):
+            continue
+
+        meta_path = ckpt_dir / "checkpoint_meta.json"
+        if meta_path.is_file():
+            try:
+                meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(meta_obj, dict):
+                continue
+            if "files_sha256" in meta_obj:
+                if (
+                    _verify_drive_snapshot(
+                        ckpt_dir,
+                        expected_base_revision=expected_base_revision,
+                        expected_config_sha256=expected_config_sha256,
+                        expected_dataset_sha256=expected_dataset_sha256,
+                    )
+                    is None
+                ):
+                    continue
+            else:
+                if (
+                    meta_obj.get("base_revision") != expected_base_revision
+                    or meta_obj.get("config_sha256") != expected_config_sha256
+                    or meta_obj.get("dataset_sha256") != expected_dataset_sha256
+                ):
+                    continue
+                if (
+                    "weight_identity" in meta_obj
+                    and meta_obj.get("weight_identity") != "lora_adapter_only"
+                ):
+                    continue
+        else:
+            if verified_run_manifest is None:
+                continue
+
         return step, ckpt_dir, trainer_state
     return None
 
 
-def _resolve_latest_verified_trainer_state(
+def resolve_verified_checkpoint_for_run(
     run_cfg: RunConfig,
     *,
     work_dir: Path,
     drive_run_dir: Path,
-    data_dir: Path | None,
-    dataset_manifest: Path | None,
-    dataset_sha256: str | None,
-) -> dict[str, Any] | None:
+    data_dir: Path | None = None,
+    dataset_manifest: Path | None = None,
+    dataset_sha256: str | None = None,
+) -> VerifiedCheckpointResolution | None:
+    """Resolve one identity-verified checkpoint (Drive SHA256 or verified local) for adapter & telemetry use."""
+    expected_hashes = _resolve_expected_identity_hashes(
+        run_cfg,
+        work_dir=work_dir,
+        data_dir=data_dir,
+        dataset_manifest=dataset_manifest,
+        dataset_sha256=dataset_sha256,
+    )
+    if expected_hashes is None:
+        return None
+    cfg_sha, ds_sha = expected_hashes
+
     local_match = _find_latest_verified_local_checkpoint(
         work_dir / "checkpoints",
         expected_base_revision=run_cfg.model.revision,
+        expected_config_sha256=cfg_sha,
+        expected_dataset_sha256=ds_sha,
+        work_dir=work_dir,
     )
 
     drive_match: tuple[int, Path, dict[str, Any]] | None = None
     if drive_run_dir.is_dir():
-        cfg_sha = _compute_config_sha256(run_cfg)
-        try:
-            ds_sha = _resolve_dataset_sha256(
-                run_cfg,
-                dataset_manifest_path=dataset_manifest,
-                explicit_sha256=dataset_sha256,
-                data_dir=data_dir,
-                work_dir=work_dir,
-            )
-        except FileNotFoundError:
-            ds_sha = _resolve_dataset_sha256(run_cfg, work_dir=work_dir)
-        if (
-            dataset_sha256 is None
-            and dataset_manifest is None
-            and data_dir is None
-            and not (work_dir / "prepared_data" / "train.jsonl").is_file()
-        ):
-            run_manifest_path = work_dir / "run_manifest.json"
-            if run_manifest_path.is_file():
-                try:
-                    recorded_manifest = RunManifest.model_validate_json(
-                        run_manifest_path.read_text(encoding="utf-8")
-                    )
-                    if (
-                        recorded_manifest.resolved_config_sha256 == cfg_sha
-                        and recorded_manifest.model_revision == run_cfg.model.revision
-                        and recorded_manifest.dataset_manifest_sha256
-                    ):
-                        ds_sha = recorded_manifest.dataset_manifest_sha256
-                except Exception:
-                    pass
         drive_ckpt = resolve_and_verify_checkpoint(
             drive_run_dir=drive_run_dir,
             expected_base_revision=run_cfg.model.revision,
@@ -1715,13 +1851,47 @@ def _resolve_latest_verified_trainer_state(
             except (OSError, json.JSONDecodeError, ValueError):
                 drive_match = None
 
-    if drive_match is not None and local_match is not None:
-        return drive_match[2] if drive_match[0] >= local_match[0] else local_match[2]
-    if drive_match is not None:
-        return drive_match[2]
+    if drive_match is not None and (local_match is None or drive_match[0] >= local_match[0]):
+        step, ckpt_dir, state = drive_match
+        return VerifiedCheckpointResolution(
+            checkpoint_dir=ckpt_dir,
+            step=step,
+            trainer_state=state,
+            source="drive",
+            config_sha256=cfg_sha,
+            dataset_sha256=ds_sha,
+        )
     if local_match is not None:
-        return local_match[2]
+        step, ckpt_dir, state = local_match
+        return VerifiedCheckpointResolution(
+            checkpoint_dir=ckpt_dir,
+            step=step,
+            trainer_state=state,
+            source="local",
+            config_sha256=cfg_sha,
+            dataset_sha256=ds_sha,
+        )
     return None
+
+
+def _resolve_latest_verified_trainer_state(
+    run_cfg: RunConfig,
+    *,
+    work_dir: Path,
+    drive_run_dir: Path,
+    data_dir: Path | None,
+    dataset_manifest: Path | None,
+    dataset_sha256: str | None,
+) -> dict[str, Any] | None:
+    resolved = resolve_verified_checkpoint_for_run(
+        run_cfg,
+        work_dir=work_dir,
+        drive_run_dir=drive_run_dir,
+        data_dir=data_dir,
+        dataset_manifest=dataset_manifest,
+        dataset_sha256=dataset_sha256,
+    )
+    return resolved.trainer_state if resolved is not None else None
 
 
 def _read_train_samples_from_artifacts(
@@ -1730,13 +1900,15 @@ def _read_train_samples_from_artifacts(
     dataset_manifest: Path | None,
     work_dir: Path,
     trainer_state: Mapping[str, Any] | None,
+    allow_work_prepared_fallback: bool = True,
 ) -> tuple[int | None, str]:
     manifest_candidates: list[Path] = []
     if dataset_manifest is not None:
         manifest_candidates.append(_resolve_repo_path(dataset_manifest))
     if data_dir is not None:
         manifest_candidates.append(_resolve_repo_path(data_dir) / "dataset_manifest.json")
-    manifest_candidates.append(work_dir / "prepared_data" / "dataset_manifest.json")
+    if allow_work_prepared_fallback:
+        manifest_candidates.append(work_dir / "prepared_data" / "dataset_manifest.json")
 
     for manifest_path in manifest_candidates:
         if not manifest_path.is_file():
@@ -1757,7 +1929,8 @@ def _read_train_samples_from_artifacts(
         jsonl_candidates.append(_resolve_repo_path(data_dir) / "train.jsonl")
     if dataset_manifest is not None:
         jsonl_candidates.append(_resolve_repo_path(dataset_manifest).parent / "train.jsonl")
-    jsonl_candidates.append(work_dir / "prepared_data" / "train.jsonl")
+    if allow_work_prepared_fallback:
+        jsonl_candidates.append(work_dir / "prepared_data" / "train.jsonl")
 
     for train_jsonl in jsonl_candidates:
         if not train_jsonl.is_file():
@@ -1804,9 +1977,19 @@ def _resolve_training_telemetry(
         actual_tokens = int(override_tokens_trained)
         tokens_source = "cli_override"
 
+    expected_hashes: tuple[str, str] | None = None
+    resolved_ckpt: VerifiedCheckpointResolution | None = None
+    verified_manifest: RunManifest | None = None
     trainer_state: dict[str, Any] | None = None
     if actual_tokens is None or actual_samples is None:
-        trainer_state = _resolve_latest_verified_trainer_state(
+        expected_hashes = _resolve_expected_identity_hashes(
+            run_cfg,
+            work_dir=work_dir,
+            data_dir=data_dir,
+            dataset_manifest=dataset_manifest,
+            dataset_sha256=dataset_sha256,
+        )
+        resolved_ckpt = resolve_verified_checkpoint_for_run(
             run_cfg,
             work_dir=work_dir,
             drive_run_dir=drive_run_dir,
@@ -1814,6 +1997,14 @@ def _resolve_training_telemetry(
             dataset_manifest=dataset_manifest,
             dataset_sha256=dataset_sha256,
         )
+        trainer_state = resolved_ckpt.trainer_state if resolved_ckpt is not None else None
+        if expected_hashes is not None:
+            verified_manifest = _load_verified_run_manifest(
+                work_dir,
+                expected_base_revision=run_cfg.model.revision,
+                expected_config_sha256=expected_hashes[0],
+                expected_dataset_sha256=expected_hashes[1],
+            )
 
     if actual_tokens is None:
         if trainer_state is not None:
@@ -1824,29 +2015,39 @@ def _resolve_training_telemetry(
                 actual_tokens = ts_tokens
                 tokens_source = "trainer_state"
 
-        if actual_tokens is None:
-            run_manifest_path = work_dir / "run_manifest.json"
-            if run_manifest_path.is_file():
-                try:
-                    recorded = RunManifest.model_validate_json(
-                        run_manifest_path.read_text(encoding="utf-8")
-                    )
-                    if (
-                        recorded.model_revision == run_cfg.model.revision
-                        and recorded.tokens_trained is not None
-                        and recorded.tokens_trained > 0
-                    ):
-                        actual_tokens = int(recorded.tokens_trained)
-                        tokens_source = "run_manifest"
-                except Exception:
-                    pass
+        if (
+            actual_tokens is None
+            and verified_manifest is not None
+            and verified_manifest.tokens_trained is not None
+            and verified_manifest.tokens_trained > 0
+        ):
+            actual_tokens = int(verified_manifest.tokens_trained)
+            tokens_source = "run_manifest"
 
-    if actual_samples is None:
+    if actual_samples is None and (
+        resolved_ckpt is not None or verified_manifest is not None or actual_tokens is not None
+    ):
+        allow_work_prepared = True
+        if (
+            dataset_sha256 is not None
+            and data_dir is None
+            and dataset_manifest is None
+            and expected_hashes is not None
+        ):
+            prepared_train = work_dir / "prepared_data" / "train.jsonl"
+            allow_work_prepared = (
+                prepared_train.is_file()
+                and _compute_train_jsonl_composite_sha256(
+                    prepared_train, run_cfg.model.template_sha256
+                )
+                == expected_hashes[1]
+            )
         actual_samples, samples_source = _read_train_samples_from_artifacts(
             data_dir=data_dir,
             dataset_manifest=dataset_manifest,
             work_dir=work_dir,
             trainer_state=trainer_state,
+            allow_work_prepared_fallback=allow_work_prepared,
         )
 
     if actual_tokens is None and actual_samples is None:
@@ -1910,20 +2111,11 @@ def _build_compare_snapshot_from_report(
     refusal_val = _compute_refusal_balance_score(report)
     refusal_balance_score = max(0.0, float(refusal_val)) if refusal_val is not None else None
 
-    cap_val = formal_metrics.get(
-        "capability_retention_score",
-        formal_metrics.get("reasoning_retention"),
-    )
-    if cap_val is None and report.formal_benchmarks.status == "completed" and formal_metrics:
-        numeric_vals = [
-            float(v)
-            for v in formal_metrics.values()
-            if isinstance(v, (int, float)) and not isinstance(v, bool)
-        ]
-        if numeric_vals:
-            cap_val = round(sum(numeric_vals) / len(numeric_vals), 6)
-    if cap_val is None and report.vision_regression.status == "completed":
-        cap_val = report.vision_regression.metrics.get("pass_rate")
+    cap_val = formal_metrics.get("capability_retention_score")
+    if cap_val is None:
+        cap_val = formal_metrics.get("reasoning_retention")
+    if isinstance(cap_val, bool) or not isinstance(cap_val, (int, float)):
+        cap_val = None
     capability_retention_score = max(0.0, float(cap_val)) if cap_val is not None else None
 
     short_rules = run_cfg.stage.short_compare_rules
