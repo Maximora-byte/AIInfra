@@ -96,6 +96,7 @@ from aiinfra.training.backends import (
 )
 from aiinfra.training.dpo import run_dpo
 from aiinfra.training.grpo import run_grpo
+from aiinfra.training.manifest import RunManifest
 from aiinfra.training.sft import (
     _verify_checkpoint_files_present,
     run_cpu_micro_sft,
@@ -152,22 +153,89 @@ def _compute_config_sha256(config: RunConfig) -> str:
     return _canonical_json_sha256(core_cfg.model_dump(mode="json"))
 
 
+def _sha256_file_bytes(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _bind_template_sha256(payload: Mapping[str, Any], template_sha256: str) -> str:
+    return _canonical_json_sha256(
+        {
+            **payload,
+            "template_sha256": template_sha256,
+        }
+    )
+
+
+def _compute_train_jsonl_composite_sha256(
+    train_jsonl_path: Path,
+    template_sha256: str,
+) -> str:
+    return _bind_template_sha256(
+        {"train_jsonl_sha256": _sha256_file_bytes(train_jsonl_path)},
+        template_sha256,
+    )
+
+
 def _resolve_dataset_sha256(
     config: RunConfig,
     dataset_manifest_path: Path | None = None,
     explicit_sha256: str | None = None,
+    *,
+    data_dir: Path | None = None,
+    work_dir: Path | None = None,
 ) -> str:
     if explicit_sha256 is not None:
         cleaned = explicit_sha256.strip()
         if not cleaned:
             raise ValueError("--dataset-sha256 must not be empty")
         return cleaned
+
+    template_sha256 = config.model.template_sha256
+
+    if data_dir is not None:
+        resolved_data_dir = _resolve_repo_path(data_dir)
+        train_jsonl = resolved_data_dir / "train.jsonl"
+        if not train_jsonl.is_file():
+            raise FileNotFoundError(f"Prepared training data not found: {train_jsonl}")
+        return _compute_train_jsonl_composite_sha256(train_jsonl, template_sha256)
+
     if dataset_manifest_path is not None:
         resolved = _resolve_repo_path(dataset_manifest_path)
         if not resolved.is_file():
             raise FileNotFoundError(f"Dataset manifest not found: {resolved}")
-        return hashlib.sha256(resolved.read_bytes()).hexdigest()
-    return _canonical_json_sha256(config.data.model_dump(mode="json"))
+        sibling_train = resolved.parent / "train.jsonl"
+        if sibling_train.is_file():
+            return _compute_train_jsonl_composite_sha256(sibling_train, template_sha256)
+        try:
+            manifest_obj = json.loads(resolved.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            manifest_obj = None
+        if isinstance(manifest_obj, dict):
+            split_sha = manifest_obj.get("split_sha256")
+            if isinstance(split_sha, dict) and isinstance(split_sha.get("train"), str):
+                return _bind_template_sha256(
+                    {"train_jsonl_sha256": split_sha["train"]},
+                    template_sha256,
+                )
+        return _bind_template_sha256(
+            {"dataset_manifest_sha256": _sha256_file_bytes(resolved)},
+            template_sha256,
+        )
+
+    if work_dir is not None:
+        resolved_work = _resolve_repo_path(work_dir)
+        prepared_train = resolved_work / "prepared_data" / "train.jsonl"
+        if prepared_train.is_file():
+            return _compute_train_jsonl_composite_sha256(prepared_train, template_sha256)
+
+    return _bind_template_sha256(
+        {"data": config.data.model_dump(mode="json")},
+        template_sha256,
+    )
 
 
 def _default_work_dir(config: RunConfig) -> Path:
@@ -1046,6 +1114,8 @@ def train_cmd(
             run_cfg,
             dataset_manifest_path=dataset_manifest,
             explicit_sha256=dataset_sha256,
+            data_dir=resolved_data_dir,
+            work_dir=resolved_work,
         )
     except Exception as exc:
         typer.echo(f"Failed resolving config/dataset SHA256: {exc}", err=True)
@@ -1059,7 +1129,7 @@ def train_cmd(
         except Exception as exc:
             typer.echo(f"Invalid --resume-from checkpoint: {exc}", err=True)
             raise typer.Exit(code=1) from exc
-    elif resume:
+    elif resume and resolved_data_dir is not None:
         resolved_resume = resolve_and_verify_checkpoint(
             drive_run_dir=resolved_drive_run,
             expected_base_revision=run_cfg.model.revision,
@@ -1102,6 +1172,20 @@ def train_cmd(
             )
             train_samples = _load_jsonl_samples(prep_dir / "train.jsonl")
             val_samples = _load_jsonl_samples(prep_dir / "val.jsonl")
+            resolved_dataset_sha256 = _resolve_dataset_sha256(
+                run_cfg,
+                dataset_manifest_path=dataset_manifest,
+                explicit_sha256=dataset_sha256,
+                data_dir=resolved_data_dir,
+                work_dir=resolved_work,
+            )
+            if resume and resume_from is None:
+                resolved_resume = resolve_and_verify_checkpoint(
+                    drive_run_dir=resolved_drive_run,
+                    expected_base_revision=run_cfg.model.revision,
+                    expected_config_sha256=config_sha256,
+                    expected_dataset_sha256=resolved_dataset_sha256,
+                )
 
         raw_train_examples = [
             tokenize_sample_with_labels(s, processor, run_cfg.stage.max_seq_length)
@@ -1228,6 +1312,9 @@ def sync_cmd(
     work_dir: Path | None = typer.Option(
         None, "--work-dir", help="Work directory used to auto-discover checkpoints."
     ),
+    data_dir: Path | None = typer.Option(
+        None, "--data-dir", help="Optional prepared data directory with train.jsonl for SHA256 binding."
+    ),
     step: int | None = typer.Option(
         None, "--step", help="Global step number (inferred from checkpoint dir or trainer_state.json if omitted)."
     ),
@@ -1256,10 +1343,34 @@ def sync_cmd(
             stage=stage,
         )
         cfg_sha = config_sha256.strip() if config_sha256 else _compute_config_sha256(run_cfg)
-        ds_sha = _resolve_dataset_sha256(
-            run_cfg, dataset_manifest_path=dataset_manifest, explicit_sha256=dataset_sha256
-        )
         resolved_work = work_dir or _default_work_dir(run_cfg)
+        ds_sha = _resolve_dataset_sha256(
+            run_cfg,
+            dataset_manifest_path=dataset_manifest,
+            explicit_sha256=dataset_sha256,
+            data_dir=data_dir,
+            work_dir=resolved_work,
+        )
+        if (
+            dataset_sha256 is None
+            and dataset_manifest is None
+            and data_dir is None
+            and not (resolved_work / "prepared_data" / "train.jsonl").is_file()
+        ):
+            run_manifest_path = resolved_work / "run_manifest.json"
+            if run_manifest_path.is_file():
+                try:
+                    recorded_manifest = RunManifest.model_validate_json(
+                        run_manifest_path.read_text(encoding="utf-8")
+                    )
+                    if (
+                        recorded_manifest.resolved_config_sha256 == cfg_sha
+                        and recorded_manifest.model_revision == run_cfg.model.revision
+                        and recorded_manifest.dataset_manifest_sha256
+                    ):
+                        ds_sha = recorded_manifest.dataset_manifest_sha256
+                except Exception:
+                    pass
         resolved_drive_run = drive_run_dir or _default_drive_run_dir(run_cfg)
         if local_ckpt_dir is not None:
             resolved_ckpt = local_ckpt_dir
@@ -1370,6 +1481,12 @@ def restore_cmd(
         "--drive-run-dir",
         help="Drive checkpoint directory (defaults to <drive_root>/checkpoints/<model_name>/<run_name>).",
     ),
+    work_dir: Path | None = typer.Option(
+        None, "--work-dir", help="Optional work directory used to resolve prepared_data/train.jsonl."
+    ),
+    data_dir: Path | None = typer.Option(
+        None, "--data-dir", help="Optional prepared data directory with train.jsonl for SHA256 verification."
+    ),
     dataset_manifest: Path | None = typer.Option(
         None, "--dataset-manifest", help="Optional dataset_manifest.json path for SHA256 verification."
     ),
@@ -1393,8 +1510,13 @@ def restore_cmd(
             stage=stage,
         )
         cfg_sha = config_sha256.strip() if config_sha256 else _compute_config_sha256(run_cfg)
+        resolved_work = work_dir or _default_work_dir(run_cfg)
         ds_sha = _resolve_dataset_sha256(
-            run_cfg, dataset_manifest_path=dataset_manifest, explicit_sha256=dataset_sha256
+            run_cfg,
+            dataset_manifest_path=dataset_manifest,
+            explicit_sha256=dataset_sha256,
+            data_dir=data_dir,
+            work_dir=resolved_work,
         )
         resolved_drive_run = drive_run_dir or _default_drive_run_dir(run_cfg)
         resolved_ckpt = resolve_and_verify_checkpoint(
@@ -1568,6 +1690,9 @@ def export_cmd(
     export_cfg: Path = typer.Option(
         _DEFAULT_EXPORT, "--export", "--export-config", help="ExportConfig YAML path."
     ),
+    data_dir: Path | None = typer.Option(
+        None, "--data-dir", help="Optional prepared data directory with train.jsonl for SHA256 verification."
+    ),
     dataset_manifest: Path | None = typer.Option(
         None, "--dataset-manifest", help="Optional dataset_manifest.json path for SHA256 verification."
     ),
@@ -1623,16 +1748,18 @@ def export_cmd(
         cfg_export = run_cfg.export
         if not dry_run_preflight:
             assert_verified_for_live_run(run_cfg, check_model=True, check_data=False)
+        resolved_work = work_dir or _default_work_dir(run_cfg)
         resolved_dataset_sha256 = _resolve_dataset_sha256(
             run_cfg,
             dataset_manifest_path=dataset_manifest,
             explicit_sha256=dataset_sha256,
+            data_dir=data_dir,
+            work_dir=resolved_work,
         )
     except Exception as exc:
         typer.echo(f"Failed loading export RunConfig: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
-    resolved_work = work_dir or _default_work_dir(run_cfg)
     resolved_drive = drive_dir or Path(run_cfg.storage.drive_root)
     probe = probe_hardware(temp_dir=resolved_work, drive_dir=resolved_drive)
 

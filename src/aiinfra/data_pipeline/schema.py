@@ -59,11 +59,12 @@ class CanonicalSample(BaseModel):
 
 
 class SourceStats(BaseModel):
-    """Per-source over-length drop accounting."""
+    """Per-source over-length and weighted-sampling drop accounting."""
 
     total: int = Field(..., ge=0)
     kept: int = Field(..., ge=0)
     dropped_overlength: int = Field(..., ge=0)
+    weighted_dropped: int = Field(default=0, ge=0)
     drop_rate: float = Field(..., ge=0.0, le=1.0)
 
 
@@ -74,6 +75,7 @@ class DatasetManifest(BaseModel):
     max_seq_length: int = Field(..., gt=0)
     total_input: int = Field(..., ge=0)
     duplicates_removed: int = Field(..., ge=0)
+    weighted_dropped: int = Field(default=0, ge=0)
     total_kept: int = Field(..., ge=0)
     thinking_count: int = Field(..., ge=0)
     thinking_ratio: float = Field(..., ge=0.0, le=1.0)

@@ -84,6 +84,8 @@ class SftRunResult(BaseModel):
     resumed_from: str | None = None
     verification_level: str
     execution_mode: Literal["live", "offline_fixture"] = "live"
+    tokens_trained: int = 0
+    stopped_by_token_budget: bool = False
 
 
 def _save_safetensors_file(tensors: dict[str, torch.Tensor], path: Path) -> None:
@@ -466,6 +468,7 @@ def run_cpu_micro_sft(
         trainer_state = load_full_checkpoint(resume_path, model, optimizer, scheduler)
         start_step = int(trainer_state["global_step"])
         sample_cursor = int(trainer_state["sample_cursor"])
+        tokens_trained = int(trainer_state.get("tokens_trained", 0))
         last_loss = float(trainer_state["last_loss"])
         last_lr = float(trainer_state["last_lr"])
         if start_step >= target_end_step:
@@ -477,69 +480,88 @@ def run_cpu_micro_sft(
         random.seed(config.data.seed)
         start_step = 0
         sample_cursor = 0
+        tokens_trained = 0
         last_loss = 0.0
         last_lr = float(scheduler.get_last_lr()[0])
 
     batch_size = config.stage.per_device_train_batch_size
     grad_accum = config.stage.gradient_accumulation_steps
+    token_budget = _resolve_max_token_budget(config)
+    stopped_by_token_budget = bool(
+        token_budget is not None and tokens_trained >= token_budget
+    )
     checkpoint_dirs: list[str] = []
     global_step = start_step
 
-    model.train()
-    for step_num in range(start_step + 1, target_end_step + 1):
-        optimizer.zero_grad(set_to_none=True)
-        step_loss = 0.0
-        for _ in range(grad_accum):
-            micro_examples, sample_cursor = _draw_deterministic_microbatch(
-                validated_examples, sample_cursor, batch_size, config.data.seed
-            )
-            batch = collator(micro_examples)
-            loss = _compute_causal_lm_loss(model, batch)
-            (loss / grad_accum).backward()
-            step_loss += float(loss.detach().item()) / grad_accum
+    if not stopped_by_token_budget:
+        model.train()
+        for step_num in range(start_step + 1, target_end_step + 1):
+            optimizer.zero_grad(set_to_none=True)
+            step_loss = 0.0
+            for _ in range(grad_accum):
+                micro_examples, sample_cursor = _draw_deterministic_microbatch(
+                    validated_examples, sample_cursor, batch_size, config.data.seed
+                )
+                batch = collator(micro_examples)
+                tokens_trained += int(batch["attention_mask"].sum().item())
+                loss = _compute_causal_lm_loss(model, batch)
+                (loss / grad_accum).backward()
+                step_loss += float(loss.detach().item()) / grad_accum
 
-        optimizer.step()
-        scheduler.step()
-        global_step = step_num
-        last_loss = step_loss
-        last_lr = float(scheduler.get_last_lr()[0])
+            optimizer.step()
+            scheduler.step()
+            global_step = step_num
+            last_loss = step_loss
+            last_lr = float(scheduler.get_last_lr()[0])
 
-        if global_step % save_every_steps == 0 or global_step == target_end_step:
-            ckpt_dir = checkpoints_root / f"checkpoint-{global_step}"
-            adapter_state = {
-                name: param.detach().cpu().clone()
-                for name, param in model.named_parameters()
-                if param.requires_grad
-            }
-            adapter_cfg = {
-                "peft_type": "LORA",
-                "r": config.stage.lora_r,
-                "lora_alpha": config.stage.lora_alpha,
-                "lora_dropout": config.stage.lora_dropout,
-                "target_modules": matched_targets,
-            }
-            trainer_state = {
-                "global_step": global_step,
-                "sample_cursor": sample_cursor,
-                "last_loss": last_loss,
-                "last_lr": last_lr,
-                "total_steps": total_steps,
-                "base_repo_id": config.model.repo_id,
-                "base_revision": config.model.revision,
-            }
-            save_full_checkpoint(
-                checkpoint_dir=ckpt_dir,
-                adapter_state=adapter_state,
-                adapter_config=adapter_cfg,
-                optimizer=optimizer,
-                scheduler=scheduler,
-                trainer_state=trainer_state,
-                base_repo_id=config.model.repo_id,
-                base_revision=config.model.revision,
-            )
-            checkpoint_dirs.append(str(ckpt_dir))
-            if on_checkpoint_saved is not None:
-                on_checkpoint_saved(ckpt_dir, global_step)
+            budget_reached = token_budget is not None and tokens_trained >= token_budget
+            if budget_reached:
+                stopped_by_token_budget = True
+
+            if (
+                global_step % save_every_steps == 0
+                or global_step == target_end_step
+                or budget_reached
+            ):
+                ckpt_dir = checkpoints_root / f"checkpoint-{global_step}"
+                adapter_state = {
+                    name: param.detach().cpu().clone()
+                    for name, param in model.named_parameters()
+                    if param.requires_grad
+                }
+                adapter_cfg = {
+                    "peft_type": "LORA",
+                    "r": config.stage.lora_r,
+                    "lora_alpha": config.stage.lora_alpha,
+                    "lora_dropout": config.stage.lora_dropout,
+                    "target_modules": matched_targets,
+                }
+                trainer_state = {
+                    "global_step": global_step,
+                    "sample_cursor": sample_cursor,
+                    "tokens_trained": tokens_trained,
+                    "last_loss": last_loss,
+                    "last_lr": last_lr,
+                    "total_steps": total_steps,
+                    "base_repo_id": config.model.repo_id,
+                    "base_revision": config.model.revision,
+                }
+                save_full_checkpoint(
+                    checkpoint_dir=ckpt_dir,
+                    adapter_state=adapter_state,
+                    adapter_config=adapter_cfg,
+                    optimizer=optimizer,
+                    scheduler=scheduler,
+                    trainer_state=trainer_state,
+                    base_repo_id=config.model.repo_id,
+                    base_revision=config.model.revision,
+                )
+                checkpoint_dirs.append(str(ckpt_dir))
+                if on_checkpoint_saved is not None:
+                    on_checkpoint_saved(ckpt_dir, global_step)
+
+            if budget_reached:
+                break
 
     manifest = build_run_manifest(
         run_id=config.stage.run_name,
@@ -549,6 +571,7 @@ def run_cpu_micro_sft(
         total_param_count=total_count,
         verification_level="cpu_micro_test",
         dataset_manifest_sha256=dataset_manifest_sha256,
+        tokens_trained=tokens_trained,
     )
     manifest_path = write_run_manifest(manifest, work_path / "run_manifest.json")
 
@@ -562,7 +585,53 @@ def run_cpu_micro_sft(
         resumed_from=str(resume_from) if resume_from is not None else None,
         verification_level="cpu_micro_test",
         execution_mode="offline_fixture",
+        tokens_trained=tokens_trained,
+        stopped_by_token_budget=stopped_by_token_budget,
     )
+
+
+def _resolve_max_token_budget(config: RunConfig) -> int | None:
+    rules = config.stage.short_compare_rules
+    if rules is not None and rules.max_token_budget > 0:
+        return int(rules.max_token_budget)
+    return None
+
+
+def _read_prior_tokens_trained(resume_from: Path | None) -> int:
+    if resume_from is None:
+        return 0
+    state_path = Path(resume_from) / "trainer_state.json"
+    if not state_path.is_file():
+        return 0
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return 0
+    if not isinstance(state, Mapping):
+        return 0
+    for key in ("num_input_tokens_seen", "tokens_trained"):
+        raw = state.get(key)
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+            return raw
+    return 0
+
+
+class _TokenCountingCollator:
+    """Collator wrapper accumulating non-padding input tokens per collated batch."""
+
+    def __init__(self, inner: PreTokenizedSFTCollator) -> None:
+        self._inner = inner
+        self.pad_token_id = inner.pad_token_id
+        self.tokens_seen = 0
+
+    def __call__(
+        self, features: Sequence[TokenizedExample | Mapping[str, Sequence[int]]]
+    ) -> dict[str, Any]:
+        batch = self._inner(features)
+        attn = batch.get("attention_mask")
+        if isinstance(attn, torch.Tensor):
+            self.tokens_seen += int(attn.sum().item())
+        return batch
 
 
 def _unwrap_backend(backend: Any) -> Any:
@@ -660,9 +729,21 @@ def run_sft(
     work_path = Path(work_dir)
     checkpoints_root = work_path / "checkpoints"
     checkpoints_root.mkdir(parents=True, exist_ok=True)
-    collator = PreTokenizedSFTCollator(pad_token_id=pad_token_id)
+    collator = _TokenCountingCollator(PreTokenizedSFTCollator(pad_token_id=pad_token_id))
+    token_budget = _resolve_max_token_budget(config)
+    prior_tokens = _read_prior_tokens_trained(resume_from)
 
     saved_checkpoints: list[str] = []
+
+    def _current_tokens_trained(state: Any) -> int:
+        state_tokens = getattr(state, "num_input_tokens_seen", None)
+        if (
+            isinstance(state_tokens, int)
+            and not isinstance(state_tokens, bool)
+            and state_tokens > 0
+        ):
+            return state_tokens
+        return prior_tokens + collator.tokens_seen
 
     class _PostCheckpointCallback(TrainerCallback):
         def on_save(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
@@ -693,12 +774,38 @@ def run_sft(
         dataset_kwargs={"skip_prepare_dataset": True},
         bf16=(config.hardware.precision == "bf16" and torch.cuda.is_available()),
         dataloader_pin_memory=torch.cuda.is_available(),
+        include_num_input_tokens_seen="non_padding",
         seed=config.data.seed,
         logging_steps=1,
         report_to="none",
     )
 
     callbacks: list[Any] = [_PostCheckpointCallback()]
+    budget_callback: Any | None = None
+    if token_budget is not None:
+
+        class _TokenBudgetStoppingCallback(TrainerCallback):
+            def __init__(self) -> None:
+                self.stopped = False
+
+            def on_train_begin(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+                del args, kwargs
+                if _current_tokens_trained(state) >= token_budget:
+                    self.stopped = True
+                    control.should_training_stop = True
+                return control
+
+            def on_step_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+                del args, kwargs
+                if _current_tokens_trained(state) >= token_budget:
+                    self.stopped = True
+                    control.should_save = True
+                    control.should_training_stop = True
+                return control
+
+        budget_callback = _TokenBudgetStoppingCallback()
+        callbacks.append(budget_callback)
+
     if stop_at_step is not None:
 
         class _StopAtStepCallback(TrainerCallback):
@@ -730,7 +837,12 @@ def run_sft(
     final_step = int(getattr(train_output, "global_step", 0))
     final_loss = float(getattr(train_output, "training_loss", 0.0))
     final_lr = float(config.stage.learning_rate)
-    log_history = getattr(getattr(trainer, "state", None), "log_history", None)
+    trainer_state_obj = getattr(trainer, "state", None)
+    tokens_trained = _current_tokens_trained(trainer_state_obj)
+    stopped_by_token_budget = bool(
+        budget_callback is not None and budget_callback.stopped
+    )
+    log_history = getattr(trainer_state_obj, "log_history", None)
     if isinstance(log_history, Sequence):
         for entry in reversed(log_history):
             if isinstance(entry, Mapping) and "learning_rate" in entry:
@@ -751,6 +863,7 @@ def run_sft(
         total_param_count=param_report.total_param_count,
         verification_level=verification_level,
         dataset_manifest_sha256=dataset_manifest_sha256,
+        tokens_trained=tokens_trained,
     )
     manifest_path = write_run_manifest(manifest, work_path / "run_manifest.json")
 
@@ -763,4 +876,6 @@ def run_sft(
         manifest_path=str(manifest_path),
         resumed_from=str(resume_from) if resume_from is not None else None,
         verification_level=verification_level,
+        tokens_trained=tokens_trained,
+        stopped_by_token_budget=stopped_by_token_budget,
     )

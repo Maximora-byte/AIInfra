@@ -1335,7 +1335,17 @@ def test_cli_dataset_manifest_and_sha256_parity_across_sync_train_and_export(
     )
     assert prep_res.exit_code == 0, prep_res.output
     manifest_file = prepared_dir / "dataset_manifest.json"
-    manifest_sha = hashlib.sha256(manifest_file.read_bytes()).hexdigest()
+    official_run_cfg = load_run_config(
+        model_path=CONFIGS_DIR / "models" / "qwen38_27b_official.yaml",
+        hardware_path=CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml",
+        storage_path=CONFIGS_DIR / "storage" / "drive_primary.yaml",
+        data_path=CONFIGS_DIR / "data" / "smoke_local.yaml",
+        stage_path=CONFIGS_DIR / "stages" / "sft_smoke.yaml",
+    )
+    manifest_sha = cli_mod._resolve_dataset_sha256(
+        official_run_cfg, dataset_manifest_path=manifest_file
+    )
+    assert manifest_sha != hashlib.sha256(manifest_file.read_bytes()).hexdigest()
 
     drive_root = tmp_path / "drive_root"
     drive_run = drive_root / "checkpoints" / "qwen38_27b_official" / "sft_smoke"
@@ -2253,6 +2263,179 @@ def test_cli_prepare_data_real_tokenizer_vs_offline_tokenizer_and_verification_g
     assert off_payload["execution_mode"] == "live"
     assert off_payload["tokenizer_mode"] == "offline_test_tokenizer"
     assert tokenizer_calls == []
+
+
+def test_cli_dataset_sha256_binds_actual_train_jsonl_bytes_and_template_sha256(
+    tmp_path: Path,
+) -> None:
+    from aiinfra.colab_runners.drive_sync import resolve_and_verify_checkpoint
+
+    prepared_dir = tmp_path / "prepared"
+    prep_res = runner.invoke(
+        app,
+        [
+            "prepare-data",
+            "--data",
+            str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--output-dir",
+            str(prepared_dir),
+        ],
+    )
+    assert prep_res.exit_code == 0, prep_res.output
+
+    run_cfg = load_run_config(
+        model_path=CONFIGS_DIR / "models" / "qwen38_27b_official.yaml",
+        hardware_path=CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml",
+        storage_path=CONFIGS_DIR / "storage" / "drive_primary.yaml",
+        data_path=CONFIGS_DIR / "data" / "smoke_local.yaml",
+        stage_path=CONFIGS_DIR / "stages" / "sft_smoke.yaml",
+    )
+    cfg_sha = cli_mod._compute_config_sha256(run_cfg)
+    initial_ds_sha = cli_mod._resolve_dataset_sha256(run_cfg, data_dir=prepared_dir)
+
+    # Template hash change alone MUST change dataset_sha256.
+    alt_template_cfg = run_cfg.model_copy(
+        update={"model": run_cfg.model.model_copy(update={"template_sha256": "9" * 64})}
+    )
+    assert (
+        cli_mod._resolve_dataset_sha256(alt_template_cfg, data_dir=prepared_dir)
+        != initial_ds_sha
+    )
+
+    drive_run = tmp_path / "drive" / "checkpoints" / "qwen38_27b_official" / "sft_smoke"
+    work_1 = tmp_path / "work_1"
+    train_1 = runner.invoke(
+        app,
+        [
+            "train",
+            "--model",
+            str(CONFIGS_DIR / "models" / "qwen38_27b_official.yaml"),
+            "--hardware",
+            str(CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml"),
+            "--storage",
+            str(CONFIGS_DIR / "storage" / "drive_primary.yaml"),
+            "--data",
+            str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--data-dir",
+            str(prepared_dir),
+            "--work-dir",
+            str(work_1),
+            "--drive-run-dir",
+            str(drive_run),
+            "--sync-to-drive",
+            "--cpu-micro-smoke",
+            "--micro-steps",
+            "1",
+        ],
+    )
+    assert train_1.exit_code == 0, train_1.output
+    rm_1 = RunManifest.model_validate_json((work_1 / "run_manifest.json").read_text(encoding="utf-8"))
+    assert rm_1.dataset_manifest_sha256 == initial_ds_sha
+    assert (
+        resolve_and_verify_checkpoint(
+            drive_run_dir=drive_run,
+            expected_base_revision=run_cfg.model.revision,
+            expected_config_sha256=cfg_sha,
+            expected_dataset_sha256=initial_ds_sha,
+        )
+        == drive_run / "checkpoint-1"
+    )
+
+    restore_ok = runner.invoke(
+        app,
+        [
+            "restore",
+            "--data",
+            str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--data-dir",
+            str(prepared_dir),
+            "--drive-run-dir",
+            str(drive_run),
+            "--require",
+        ],
+    )
+    assert restore_ok.exit_code == 0, restore_ok.output
+
+    # Modify 1 byte of train.jsonl without touching any YAML config.
+    train_jsonl_path = prepared_dir / "train.jsonl"
+    raw_bytes = bytearray(train_jsonl_path.read_bytes())
+    target_idx = raw_bytes.index(b'"sample_id"')
+    # Mutate a safe character inside the first sample's group_id/content string while keeping valid JSONL.
+    raw_text = raw_bytes.decode("utf-8")
+    first_line, rest = raw_text.split("\n", 1)
+    first_obj = json.loads(first_line)
+    old_id = first_obj["sample_id"]
+    first_obj["sample_id"] = old_id[:-1] + ("Z" if old_id[-1] != "Z" else "Y")
+    assert len(first_obj["sample_id"]) == len(old_id)
+    mutated_text = json.dumps(first_obj, ensure_ascii=False) + "\n" + rest
+    train_jsonl_path.write_text(mutated_text, encoding="utf-8", newline="\n")
+    assert target_idx >= 0
+
+    mutated_ds_sha = cli_mod._resolve_dataset_sha256(run_cfg, data_dir=prepared_dir)
+    assert mutated_ds_sha != initial_ds_sha
+    assert (
+        resolve_and_verify_checkpoint(
+            drive_run_dir=drive_run,
+            expected_base_revision=run_cfg.model.revision,
+            expected_config_sha256=cfg_sha,
+            expected_dataset_sha256=mutated_ds_sha,
+        )
+        is None
+    )
+
+    restore_rejected = runner.invoke(
+        app,
+        [
+            "restore",
+            "--data",
+            str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--data-dir",
+            str(prepared_dir),
+            "--drive-run-dir",
+            str(drive_run),
+            "--require",
+        ],
+    )
+    assert restore_rejected.exit_code != 0
+
+    work_2 = tmp_path / "work_2"
+    train_2 = runner.invoke(
+        app,
+        [
+            "train",
+            "--model",
+            str(CONFIGS_DIR / "models" / "qwen38_27b_official.yaml"),
+            "--hardware",
+            str(CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml"),
+            "--storage",
+            str(CONFIGS_DIR / "storage" / "drive_primary.yaml"),
+            "--data",
+            str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--data-dir",
+            str(prepared_dir),
+            "--work-dir",
+            str(work_2),
+            "--drive-run-dir",
+            str(drive_run),
+            "--resume",
+            "--cpu-micro-smoke",
+            "--micro-steps",
+            "2",
+        ],
+    )
+    assert train_2.exit_code == 0, train_2.output
+    assert json.loads(train_2.output)["resumed_from"] is None
+
 
 
 

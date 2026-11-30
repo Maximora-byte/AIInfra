@@ -71,8 +71,8 @@ def test_exact_dedup_removes_identical_messages_only_and_preserves_numeric_diffe
     dup_2 = _make_sample(
         sample_id="dup-2",
         group_id="grp-dup-2",
-        user_text="Fix   null  pointer\ndereference in parser",
-        assistant_text="Add a null check   before dereferencing ptr.",
+        user_text="\r\nFix null pointer dereference in parser   \r\n",
+        assistant_text="Add a null check before dereferencing ptr.\t \n\n",
     )
     issue_1 = _make_sample(
         sample_id="num-1",
@@ -1205,5 +1205,193 @@ def test_toucan_python_literal_tool_call_and_blank_key_sanitization_validates_cl
     assert direct_calls == [
         ToolCall(id="call_0_0", name="ping_host", arguments={"host": "localhost"})
     ]
+
+
+def test_dedup_preserves_python_indentation_and_deduplicates_line_endings_and_trailing_ws() -> None:
+    indented_block = "if flag:\n    authorize()\n    transfer()"
+    unindented_transfer = "if flag:\n    authorize()\ntransfer()"
+    crlf_trailing_variant = "\r\nif flag:   \r\n    authorize()\t \r\n    transfer()  \r\n\n"
+    leading_indent_first_line = "    authorize()"
+    no_indent_first_line = "authorize()"
+
+    sample_a = _make_sample(
+        sample_id="py-a",
+        group_id="grp-py-a",
+        user_text="Inspect Python branch control flow.",
+        assistant_text=indented_block,
+    )
+    sample_b = _make_sample(
+        sample_id="py-b",
+        group_id="grp-py-b",
+        user_text="Inspect Python branch control flow.",
+        assistant_text=unindented_transfer,
+    )
+    sample_a_crlf = _make_sample(
+        sample_id="py-a-crlf",
+        group_id="grp-py-a-crlf",
+        user_text="Inspect Python branch control flow.",
+        assistant_text=crlf_trailing_variant,
+    )
+    sample_lead = _make_sample(
+        sample_id="py-lead",
+        group_id="grp-py-lead",
+        user_text="Inspect leading indent.",
+        assistant_text=leading_indent_first_line,
+    )
+    sample_nolead = _make_sample(
+        sample_id="py-nolead",
+        group_id="grp-py-nolead",
+        user_text="Inspect leading indent.",
+        assistant_text=no_indent_first_line,
+    )
+
+    assert content_fingerprint(sample_a) != content_fingerprint(sample_b)
+    assert content_fingerprint(sample_a) == content_fingerprint(sample_a_crlf)
+    assert content_fingerprint(sample_lead) != content_fingerprint(sample_nolead)
+
+    kept_distinct, removed_distinct = deduplicate_samples([sample_a, sample_b])
+    assert removed_distinct == 0
+    assert [s.sample_id for s in kept_distinct] == ["py-a", "py-b"]
+
+    kept_with_dup, removed_dup = deduplicate_samples([sample_a, sample_b, sample_a_crlf])
+    assert removed_dup == 1
+    assert [s.sample_id for s in kept_with_dup] == ["py-a", "py-b"]
+
+
+def test_build_datasets_applies_source_weights_deterministically_preserving_groups(
+    tmp_path: Path,
+) -> None:
+    source_a = DataSourceSpec(
+        name="source_a",
+        repo_id="local/source-a",
+        revision="1111111111111111111111111111111111111111",
+        domain="coding",
+        weight=1.0,
+    )
+    source_b = DataSourceSpec(
+        name="source_b",
+        repo_id="local/source-b",
+        revision="2222222222222222222222222222222222222222",
+        domain="reasoning_anchor",
+        weight=0.5,
+    )
+    config = DataMixConfig(
+        name="weighted_sampling_test",
+        sources=[source_a, source_b],
+        min_thinking_ratio=0.70,
+        val_ratio=0.1,
+        test_ratio=0.1,
+        seed=42,
+    )
+
+    samples: list[CanonicalSample] = []
+    for i in range(10):
+        samples.append(
+            _make_sample(
+                sample_id=f"a-{i}",
+                group_id=f"grp-a-{i}",
+                user_text=f"Source A prompt {i}",
+                assistant_text=f"Source A response {i}",
+                source_repo=source_a.repo_id,
+                source_revision=source_a.revision,
+                domain="coding",
+                enable_thinking=True,
+            )
+        )
+        samples.append(
+            _make_sample(
+                sample_id=f"b-{i}",
+                group_id=f"grp-b-{i}",
+                user_text=f"Source B prompt {i}",
+                assistant_text=f"Source B response {i}",
+                source_repo=source_b.repo_id,
+                source_revision=source_b.revision,
+                domain="reasoning_anchor",
+                enable_thinking=True,
+            )
+        )
+
+    out_1 = tmp_path / "run_1"
+    out_2 = tmp_path / "run_2"
+    manifest_1 = build_datasets(
+        samples=samples,
+        config=config,
+        token_counter=lambda s: 24,
+        max_seq_length=256,
+        output_dir=out_1,
+    )
+    manifest_2 = build_datasets(
+        samples=samples,
+        config=config,
+        token_counter=lambda s: 24,
+        max_seq_length=256,
+        output_dir=out_2,
+    )
+
+    assert manifest_1.sources["source_a"].total == 10
+    assert manifest_1.sources["source_a"].kept == 10
+    assert manifest_1.sources["source_a"].weighted_dropped == 0
+    assert manifest_1.sources["source_b"].total == 10
+    assert manifest_1.sources["source_b"].kept == 5
+    assert manifest_1.sources["source_b"].weighted_dropped == 5
+    assert manifest_1.weighted_dropped == 5
+    assert manifest_1.total_kept == 15
+    assert manifest_1.leakage_violations == 0
+
+    # Repeated runs with the same seed produce byte-identical splits.
+    assert manifest_1.split_sha256 == manifest_2.split_sha256
+    for split_name in ("train", "val", "test"):
+        assert (out_1 / f"{split_name}.jsonl").read_bytes() == (
+            out_2 / f"{split_name}.jsonl"
+        ).read_bytes()
+
+    # Multi-sample groups in down-sampled source keep/drop entire groups together (never partial group).
+    grouped_b: list[CanonicalSample] = [
+        _make_sample(
+            sample_id=f"ga-{i}",
+            group_id=f"ga-{i}",
+            user_text=f"GA prompt {i}",
+            assistant_text=f"GA answer {i}",
+            source_repo=source_a.repo_id,
+            source_revision=source_a.revision,
+            domain="coding",
+        )
+        for i in range(4)
+    ]
+    for grp_idx in range(4):
+        for member_idx in range(2):
+            grouped_b.append(
+                _make_sample(
+                    sample_id=f"gb-{grp_idx}-{member_idx}",
+                    group_id=f"gb-{grp_idx}",
+                    user_text=f"GB prompt {grp_idx}-{member_idx}",
+                    assistant_text=f"GB answer {grp_idx}-{member_idx}",
+                    source_repo=source_b.repo_id,
+                    source_revision=source_b.revision,
+                    domain="reasoning_anchor",
+                )
+            )
+    out_grp = tmp_path / "run_grp"
+    manifest_grp = build_datasets(
+        samples=grouped_b,
+        config=config,
+        token_counter=lambda s: 24,
+        max_seq_length=256,
+        output_dir=out_grp,
+    )
+    assert manifest_grp.sources["source_b"].kept == 4
+    reloaded_b = [
+        CanonicalSample.model_validate_json(line)
+        for split_name in ("train", "val", "test")
+        for line in (out_grp / f"{split_name}.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    b_counts_by_gid: dict[str, int] = {}
+    for s in reloaded_b:
+        if s.source_repo == source_b.repo_id:
+            b_counts_by_gid[s.group_id] = b_counts_by_gid.get(s.group_id, 0) + 1
+    assert len(b_counts_by_gid) == 2
+    assert all(cnt == 2 for cnt in b_counts_by_gid.values())
+
 
 

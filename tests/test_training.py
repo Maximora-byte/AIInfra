@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from aiinfra.config_schema import RunConfig, StageConfig, load_run_config
+from aiinfra.config_schema import RunConfig, ShortCompareRules, StageConfig, load_run_config
 from aiinfra.data_pipeline.schema import CanonicalSample, ChatMessage
 from aiinfra.templates.qwen38 import OfflineQwen38Tokenizer, TokenizedExample, tokenize_sample_with_labels
 from aiinfra.training.backends import (
@@ -866,3 +866,78 @@ def test_sft_rejects_truncated_tokenized_examples(
             pad_token_id=pad_token_id,
             backend=_MockBackend(),
         )
+
+
+def test_cpu_micro_sft_enforces_short_compare_max_token_budget(tmp_path: Path) -> None:
+    examples, pad_token_id = _build_tokenized_micro_examples(count=4)
+    base_cfg = _build_test_run_config()
+
+    # Run without budget first to measure exact 2-step non-padding token count.
+    unbounded_cfg = base_cfg.model_copy(
+        update={
+            "stage": base_cfg.stage.model_copy(
+                update={
+                    "per_device_train_batch_size": 2,
+                    "gradient_accumulation_steps": 1,
+                    "learning_rate": 1e-3,
+                    "max_steps": 6,
+                    "save_steps": 5,
+                    "short_compare_rules": None,
+                }
+            )
+        }
+    )
+    model_unbounded = _TinyHybridInnerModel(include_lora=True)
+    res_unbounded = run_cpu_micro_sft(
+        model=model_unbounded,
+        examples=examples,
+        pad_token_id=pad_token_id,
+        config=unbounded_cfg,
+        work_dir=tmp_path / "unbounded",
+        total_steps=2,
+        save_every_steps=5,
+    )
+    assert res_unbounded.stopped_by_token_budget is False
+    assert res_unbounded.tokens_trained > 0
+
+    # Set max_token_budget to just below 2-step tokens (so step 1 is below, step 2 reaches it).
+    budget = res_unbounded.tokens_trained - 1
+    budget_cfg = unbounded_cfg.model_copy(
+        update={
+            "stage": unbounded_cfg.stage.model_copy(
+                update={
+                    "short_compare_rules": ShortCompareRules(
+                        identical_eval_suite="configs/eval/eval_v1.yaml",
+                        max_train_samples=100,
+                        max_token_budget=budget,
+                        max_eval_new_tokens=64,
+                        seed=42,
+                        weights={"coding": 1.0},
+                    )
+                }
+            )
+        }
+    )
+    model_budgeted = _TinyHybridInnerModel(include_lora=True)
+    saved_steps: list[int] = []
+    res_budget = run_cpu_micro_sft(
+        model=model_budgeted,
+        examples=examples,
+        pad_token_id=pad_token_id,
+        config=budget_cfg,
+        work_dir=tmp_path / "budgeted",
+        total_steps=6,
+        save_every_steps=5,
+        on_checkpoint_saved=lambda ckpt, step: saved_steps.append(step),
+    )
+    assert res_budget.global_step == 2
+    assert res_budget.stopped_by_token_budget is True
+    assert res_budget.tokens_trained == res_unbounded.tokens_trained
+    assert res_budget.tokens_trained >= budget
+    assert saved_steps == [2]
+    assert (tmp_path / "budgeted" / "checkpoints" / "checkpoint-2" / "trainer_state.json").is_file()
+    manifest = RunManifest.model_validate_json(
+        Path(res_budget.manifest_path).read_text(encoding="utf-8")
+    )
+    assert manifest.tokens_trained == res_budget.tokens_trained
+

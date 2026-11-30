@@ -58,6 +58,7 @@ class RunManifest(BaseModel):
     colab_pins_ref: dict[str, Any]
     resolved_config_sha256: str
     dataset_manifest_sha256: str | None = None
+    tokens_trained: int | None = None
     verification_level: Literal["cpu_micro_test", "colab_gpu_run", "mock_only"]
 
 
@@ -172,6 +173,7 @@ def build_run_manifest(
     dataset_manifest_path: Path | None = None,
     dataset_manifest_sha256: str | None = None,
     gpu_info: dict[str, Any] | None = None,
+    tokens_trained: int | None = None,
 ) -> RunManifest:
     """Build a complete RunManifest capturing Git state, resolved config hash, and env separation."""
     resolved_root = Path(repo_root) if repo_root is not None else _default_repo_root()
@@ -211,6 +213,7 @@ def build_run_manifest(
         colab_pins_ref=_collect_colab_pins_ref(resolved_root, colab_pins_path),
         resolved_config_sha256=resolved_config_sha256,
         dataset_manifest_sha256=ds_sha,
+        tokens_trained=tokens_trained,
         verification_level=verification_level,
     )
 

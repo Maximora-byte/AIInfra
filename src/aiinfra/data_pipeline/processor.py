@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
+import random
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,47 +16,55 @@ from aiinfra.data_pipeline.schema import CanonicalSample, DatasetManifest, Sourc
 
 logger = logging.getLogger(__name__)
 
-_WHITESPACE_RE = re.compile(r"\s+")
 
-
-def _normalize_whitespace(text: str) -> str:
-    """Collapse whitespace runs without stripping digits, punctuation, or identifiers."""
-    return _WHITESPACE_RE.sub(" ", text).strip()
+def _normalize_preserving_indentation(text: str) -> str:
+    """Normalize line endings, trailing spaces/tabs, and outer blank lines while preserving indentation."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.rstrip(" \t") for line in normalized.split("\n")]
+    start = 0
+    while start < len(lines) and lines[start] == "":
+        start += 1
+    end = len(lines)
+    while end > start and lines[end - 1] == "":
+        end -= 1
+    return "\n".join(lines[start:end])
 
 
 def _normalize_json_value(value: Any) -> Any:
-    """Recursively normalize string whitespace in JSON structures while preserving digits."""
+    """Recursively normalize string whitespace in JSON structures while preserving indentation."""
     if isinstance(value, str):
-        return _normalize_whitespace(value)
+        return _normalize_preserving_indentation(value)
     if isinstance(value, list):
         return [_normalize_json_value(item) for item in value]
     if isinstance(value, dict):
         return {
-            _normalize_whitespace(str(k)): _normalize_json_value(v)
+            _normalize_preserving_indentation(str(k)): _normalize_json_value(v)
             for k, v in sorted(value.items(), key=lambda pair: str(pair[0]))
         }
     return value
 
 
 def content_fingerprint(sample: CanonicalSample) -> str:
-    """Compute a deterministic SHA-256 fingerprint normalizing whitespace only."""
+    """Compute a deterministic SHA-256 fingerprint normalizing outer blanks and line endings only."""
     payload = {
         "tools": _normalize_json_value(sample.tools),
         "messages": [
             {
                 "role": msg.role,
-                "content": _normalize_whitespace(msg.content),
+                "content": _normalize_preserving_indentation(msg.content),
                 "thinking": (
-                    _normalize_whitespace(msg.thinking)
+                    _normalize_preserving_indentation(msg.thinking)
                     if msg.thinking is not None
                     else None
                 ),
                 "name": (
-                    _normalize_whitespace(msg.name) if msg.name is not None else None
+                    _normalize_preserving_indentation(msg.name)
+                    if msg.name is not None
+                    else None
                 ),
                 "tool_calls": [
                     {
-                        "name": _normalize_whitespace(tc.name),
+                        "name": _normalize_preserving_indentation(tc.name),
                         "arguments": _normalize_json_value(tc.arguments),
                     }
                     for tc in msg.tool_calls
@@ -128,16 +136,73 @@ def check_split_leakage(
 
 def _resolve_source_maps(
     config: DataMixConfig,
-) -> tuple[dict[str, str], dict[str, str]]:
-    """Return (repo_or_name -> source_name, repo_or_name -> usage) lookup tables."""
+) -> tuple[dict[str, str], dict[str, str], dict[str, float]]:
+    """Return (repo_or_name -> source_name, repo_or_name -> usage, repo_or_name -> weight) tables."""
     name_map: dict[str, str] = {}
     usage_map: dict[str, str] = {}
+    weight_map: dict[str, float] = {}
     for src in config.sources:
         name_map[src.repo_id] = src.name
         name_map[src.name] = src.name
         usage_map[src.repo_id] = src.usage
         usage_map[src.name] = src.usage
-    return name_map, usage_map
+        weight_map[src.repo_id] = src.weight
+        weight_map[src.name] = src.weight
+    return name_map, usage_map, weight_map
+
+
+def _downsample_by_source_weights(
+    kept_samples: list[CanonicalSample],
+    config: DataMixConfig,
+    name_map: dict[str, str],
+    weight_map: dict[str, float],
+) -> tuple[list[CanonicalSample], dict[str, int]]:
+    """Deterministically down-sample groups for sources with relative weight < 1.0."""
+    weighted_dropped: dict[str, int] = defaultdict(int)
+    if not kept_samples or not config.sources:
+        return kept_samples, weighted_dropped
+
+    groups_by_source: dict[str, dict[str, list[int]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for idx, sample in enumerate(kept_samples):
+        source_key = name_map.get(sample.source_repo, sample.source_repo)
+        groups_by_source[source_key][sample.group_id].append(idx)
+
+    source_weights = {
+        sk: weight_map.get(sk, 1.0) for sk in sorted(groups_by_source)
+    }
+    max_weight = max(source_weights.values())
+    min_weight = min(source_weights.values())
+    if min_weight >= max_weight or max_weight <= 0.0:
+        return kept_samples, weighted_dropped
+
+    rng = random.Random(config.seed)
+    dropped_indices: set[int] = set()
+    for source_key in sorted(groups_by_source):
+        keep_ratio = source_weights[source_key] / max_weight
+        if keep_ratio >= 1.0:
+            continue
+        gids = sorted(groups_by_source[source_key].keys())
+        target_groups = max(1, int(round(len(gids) * keep_ratio)))
+        if target_groups >= len(gids):
+            continue
+        kept_gids = set(rng.sample(gids, target_groups))
+        for gid in gids:
+            if gid not in kept_gids:
+                idxs = groups_by_source[source_key][gid]
+                dropped_indices.update(idxs)
+                weighted_dropped[source_key] += len(idxs)
+
+    if not dropped_indices:
+        return kept_samples, weighted_dropped
+
+    filtered = [
+        sample
+        for idx, sample in enumerate(kept_samples)
+        if idx not in dropped_indices
+    ]
+    return filtered, weighted_dropped
 
 
 def _group_sort_key(group_id: str, seed: int) -> str:
@@ -237,9 +302,9 @@ def build_datasets(
     total_input = len(samples)
     deduped, duplicates_removed = deduplicate_samples(samples)
 
-    name_map, usage_map = _resolve_source_maps(config)
+    name_map, usage_map, weight_map = _resolve_source_maps(config)
     source_totals: dict[str, int] = defaultdict(int)
-    source_kept: dict[str, int] = defaultdict(int)
+    source_kept_before_weight: dict[str, int] = defaultdict(int)
     source_dropped: dict[str, int] = defaultdict(int)
 
     kept_samples: list[CanonicalSample] = []
@@ -250,20 +315,29 @@ def build_datasets(
         if token_count > max_seq_length:
             source_dropped[source_key] += 1
             continue
-        source_kept[source_key] += 1
+        source_kept_before_weight[source_key] += 1
         kept_samples.append(sample)
+
+    kept_samples, source_weighted_dropped = _downsample_by_source_weights(
+        kept_samples=kept_samples,
+        config=config,
+        name_map=name_map,
+        weight_map=weight_map,
+    )
 
     sources_stats: dict[str, SourceStats] = {}
     manifest_warnings: list[str] = []
     for source_key in sorted(source_totals):
         total = source_totals[source_key]
-        kept = source_kept[source_key]
         dropped = source_dropped[source_key]
+        w_dropped = source_weighted_dropped.get(source_key, 0)
+        kept = source_kept_before_weight[source_key] - w_dropped
         drop_rate = (dropped / total) if total > 0 else 0.0
         sources_stats[source_key] = SourceStats(
             total=total,
             kept=kept,
             dropped_overlength=dropped,
+            weighted_dropped=w_dropped,
             drop_rate=drop_rate,
         )
         if drop_rate > config.overlength_drop_warn_threshold:
@@ -275,6 +349,7 @@ def build_datasets(
             manifest_warnings.append(warning_msg)
             logger.warning(warning_msg)
 
+    total_weighted_dropped = sum(source_weighted_dropped.values())
     total_kept = len(kept_samples)
     thinking_count = sum(1 for sample in kept_samples if sample.enable_thinking)
     thinking_ratio = (thinking_count / total_kept) if total_kept > 0 else 0.0
@@ -304,6 +379,7 @@ def build_datasets(
         max_seq_length=max_seq_length,
         total_input=total_input,
         duplicates_removed=duplicates_removed,
+        weighted_dropped=total_weighted_dropped,
         total_kept=total_kept,
         thinking_count=thinking_count,
         thinking_ratio=thinking_ratio,

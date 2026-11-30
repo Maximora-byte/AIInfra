@@ -19,7 +19,7 @@ from aiinfra.colab_runners.drive_sync import (
     sync_checkpoint_to_drive,
     verify_adapter_only_checkpoint,
 )
-from aiinfra.config_schema import RunConfig, load_run_config
+from aiinfra.config_schema import RunConfig, ShortCompareRules, load_run_config
 from aiinfra.data_pipeline import generate_local_smoke_samples
 from aiinfra.templates.qwen38 import OfflineQwen38Tokenizer, TokenizedExample, tokenize_sample_with_labels
 from aiinfra.training.backends import (
@@ -319,3 +319,96 @@ def test_real_run_sft_continuous_vs_interrupted_resume_equivalence(tmp_path: Pat
             atol=1e-6,
             rtol=1e-6,
         )
+
+
+def test_real_run_sft_enforces_short_compare_max_token_budget_and_resume(tmp_path: Path) -> None:
+    from aiinfra.training.manifest import RunManifest
+
+    train_examples, eval_examples, pad_token_id = _build_examples()
+    # Deterministic per-example non-padding tokens -> measure 1 step and 2 steps under real SFTTrainer.
+    cfg_measure = _build_run_config(max_steps=2, save_steps=50)
+    res_two_steps = run_sft(
+        config=cfg_measure,
+        train_examples=train_examples,
+        eval_examples=eval_examples,
+        work_dir=tmp_path / "measure_2",
+        pad_token_id=pad_token_id,
+        backend=_TinyRealQwen2HybridBackend(seed=1234),
+    )
+    assert res_two_steps.global_step == 2
+    assert res_two_steps.stopped_by_token_budget is False
+    assert res_two_steps.tokens_trained > 0
+
+    cfg_one_step = _build_run_config(max_steps=1, save_steps=1)
+    res_one_step = run_sft(
+        config=cfg_one_step,
+        train_examples=train_examples,
+        eval_examples=eval_examples,
+        work_dir=tmp_path / "measure_1",
+        pad_token_id=pad_token_id,
+        backend=_TinyRealQwen2HybridBackend(seed=1234),
+    )
+    assert 0 < res_one_step.tokens_trained < res_two_steps.tokens_trained
+
+    # Configure max_steps=10 and save_steps=50, with max_token_budget between step 1 and step 2 tokens.
+    budget = res_one_step.tokens_trained + 1
+    assert budget <= res_two_steps.tokens_trained
+    rules = ShortCompareRules(
+        identical_eval_suite="configs/eval/eval_v1.yaml",
+        max_train_samples=100,
+        max_token_budget=budget,
+        max_eval_new_tokens=64,
+        seed=42,
+        weights={"coding": 1.0},
+    )
+    cfg_budget = _build_run_config(max_steps=10, save_steps=50)
+    cfg_budget = cfg_budget.model_copy(
+        update={"stage": cfg_budget.stage.model_copy(update={"short_compare_rules": rules})}
+    )
+
+    res_budget = run_sft(
+        config=cfg_budget,
+        train_examples=train_examples,
+        eval_examples=eval_examples,
+        work_dir=tmp_path / "budget_stop",
+        pad_token_id=pad_token_id,
+        backend=_TinyRealQwen2HybridBackend(seed=1234),
+    )
+    assert res_budget.global_step == 2
+    assert res_budget.stopped_by_token_budget is True
+    assert res_budget.tokens_trained == res_two_steps.tokens_trained
+    assert res_budget.tokens_trained >= budget
+    assert len(res_budget.checkpoint_dirs) == 1
+    assert Path(res_budget.checkpoint_dirs[-1]).name == "checkpoint-2"
+    manifest = RunManifest.model_validate_json(
+        Path(res_budget.manifest_path).read_text(encoding="utf-8")
+    )
+    assert manifest.tokens_trained == res_budget.tokens_trained
+
+    # Resume from step-1 checkpoint under the same token budget -> accumulates step-1 + step-2 tokens and stops at step 2.
+    cfg_resume_seed = _build_run_config(max_steps=10, save_steps=1)
+    res_step1 = run_sft(
+        config=cfg_resume_seed,
+        train_examples=train_examples,
+        eval_examples=eval_examples,
+        work_dir=tmp_path / "budget_resume",
+        pad_token_id=pad_token_id,
+        backend=_TinyRealQwen2HybridBackend(seed=1234),
+        stop_at_step=1,
+    )
+    ckpt_1 = Path(res_step1.checkpoint_dirs[-1])
+    assert ckpt_1.name == "checkpoint-1"
+
+    res_resumed_budget = run_sft(
+        config=cfg_budget,
+        train_examples=train_examples,
+        eval_examples=eval_examples,
+        work_dir=tmp_path / "budget_resume",
+        pad_token_id=pad_token_id,
+        resume_from=ckpt_1,
+        backend=_TinyRealQwen2HybridBackend(seed=1234),
+    )
+    assert res_resumed_budget.global_step == 2
+    assert res_resumed_budget.stopped_by_token_budget is True
+    assert res_resumed_budget.tokens_trained == res_two_steps.tokens_trained
+
