@@ -12,7 +12,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -71,10 +73,15 @@ from aiinfra.evaluation.runner import EvalReport, run_evaluation_suite
 from aiinfra.evaluation.sandbox import DockerSandboxExecutor
 from aiinfra.export.gguf import UnsupportedExportError, export_gguf_and_mmproj
 from aiinfra.export.merger import (
+    MERGED_MANIFEST_FILENAME,
     MergedWeightVerification,
     MergeVerificationError,
+    build_directory_integrity_manifest,
     merge_lora_preserving_multimodal,
+    verify_directory_integrity_manifest,
+    verify_merged_manifest_file,
     verify_merged_multimodal_dir,
+    write_directory_integrity_manifest,
 )
 from aiinfra.export.preflight import (
     ResourcePreflightError,
@@ -1917,21 +1924,61 @@ def _paths_on_same_filesystem(path_a: Path, path_b: Path) -> bool:
 def _sync_verified_merged_dir_to_drive(
     src_merged: Path,
     drive_merged_dir: Path,
+    *,
+    copy_hook: Callable[[Path, Path], None] | None = None,
 ) -> MergedWeightVerification:
-    """Atomically sync verified multimodal merged BF16 dir to Drive and re-verify it."""
-    drive_merged_dir.parent.mkdir(parents=True, exist_ok=True)
-    staging_dir = drive_merged_dir.parent / f".staging-{drive_merged_dir.name}"
-    shutil.rmtree(staging_dir, ignore_errors=True)
+    """Atomically stage, byte-verify (size + SHA256), publish, and re-verify merged BF16 on Drive."""
+    src_path = Path(src_merged)
+    dst_path = Path(drive_merged_dir)
+
+    verify_merged_multimodal_dir(src_path)
+    source_manifest = build_directory_integrity_manifest(src_path)
+
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = dst_path.parent / f".{dst_path.name}.staging-{uuid.uuid4().hex}"
+    prior_backup: Path | None = None
+    promoted = False
     try:
-        shutil.copytree(src_merged, staging_dir)
+        if copy_hook is not None:
+            staging_dir.mkdir(parents=True, exist_ok=False)
+            copy_hook(src_path, staging_dir)
+        else:
+            shutil.copytree(
+                src_path,
+                staging_dir,
+                ignore=shutil.ignore_patterns(MERGED_MANIFEST_FILENAME),
+            )
+
+        staged_manifest = verify_directory_integrity_manifest(staging_dir, source_manifest)
         verify_merged_multimodal_dir(staging_dir)
-        if drive_merged_dir.exists():
-            shutil.rmtree(drive_merged_dir)
-        staging_dir.rename(drive_merged_dir)
-    except Exception:
-        shutil.rmtree(staging_dir, ignore_errors=True)
-        raise
-    return verify_merged_multimodal_dir(drive_merged_dir)
+        write_directory_integrity_manifest(staging_dir, staged_manifest)
+
+        if dst_path.exists():
+            utc_ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S_%fZ")
+            prior_backup = dst_path.parent / f".{dst_path.name}.prior-{utc_ts}-{uuid.uuid4().hex[:8]}"
+            dst_path.rename(prior_backup)
+
+        try:
+            staging_dir.rename(dst_path)
+            promoted = True
+        except Exception:
+            if prior_backup is not None and prior_backup.exists() and not dst_path.exists():
+                prior_backup.rename(dst_path)
+            raise
+
+        if prior_backup is not None and prior_backup.exists():
+            shutil.rmtree(prior_backup, ignore_errors=True)
+    except Exception as exc:
+        if not promoted:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        if isinstance(exc, MergeVerificationError):
+            raise
+        raise MergeVerificationError(
+            f"Failed syncing verified merged_bf16 to {dst_path}: {exc}"
+        ) from exc
+
+    verify_merged_manifest_file(dst_path, expected_manifest=source_manifest)
+    return verify_merged_multimodal_dir(dst_path)
 
 
 @app.command("export")
@@ -2102,6 +2149,7 @@ def export_cmd(
 
     target_merged = merged_dir or (resolved_work / "merged_bf16")
     drive_merged_dir = target_export / "merged_bf16"
+    source_merged_manifest: dict[str, Any] | None = None
 
     try:
         merge_res = merge_lora_preserving_multimodal(
@@ -2109,9 +2157,15 @@ def export_cmd(
             adapter_dir=resolved_adapter,
             output_dir=target_merged,
         )
+        source_merged_manifest = build_directory_integrity_manifest(target_merged)
         if target_merged.resolve() != drive_merged_dir.resolve():
             drive_merge_res = _sync_verified_merged_dir_to_drive(target_merged, drive_merged_dir)
         else:
+            write_directory_integrity_manifest(drive_merged_dir, source_merged_manifest)
+            verify_merged_manifest_file(
+                drive_merged_dir,
+                expected_manifest=source_merged_manifest,
+            )
             drive_merge_res = merge_res
     except MergeVerificationError as exc:
         typer.echo(f"Multimodal merge verification failed: {exc}", err=True)
@@ -2171,13 +2225,28 @@ def export_cmd(
         if cfg_export.cleanup_intermediates:
             if converter is not None and hasattr(converter, "cleanup_intermediates"):
                 converter.cleanup_intermediates()
-            if (
-                export_succeeded
-                and merged_dir is None
-                and target_merged.resolve() != drive_merged_dir.resolve()
-                and target_merged.exists()
-            ):
-                shutil.rmtree(target_merged, ignore_errors=True)
+
+    if (
+        cfg_export.cleanup_intermediates
+        and export_succeeded
+        and merged_dir is None
+        and target_merged.resolve() != drive_merged_dir.resolve()
+        and target_merged.exists()
+    ):
+        try:
+            verify_merged_manifest_file(
+                drive_merged_dir,
+                expected_manifest=source_merged_manifest,
+            )
+            verify_merged_multimodal_dir(drive_merged_dir)
+        except Exception as exc:
+            typer.echo(
+                "Refusing to delete local merged_bf16 because published Drive merged_bf16 "
+                f"integrity verification failed: {exc}",
+                err=True,
+            )
+            raise typer.Exit(code=1) from exc
+        shutil.rmtree(target_merged, ignore_errors=True)
 
     typer.echo(
         json.dumps(

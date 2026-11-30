@@ -30,6 +30,11 @@ from aiinfra.export import (
     run_post_export_smoke,
     verify_merged_multimodal_dir,
 )
+from aiinfra.export.merger import (
+    MERGED_MANIFEST_FILENAME,
+    build_directory_integrity_manifest,
+    verify_directory_integrity_manifest,
+)
 from aiinfra.training.sft import _save_safetensors_file
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -105,13 +110,18 @@ def _create_merged_multimodal_fixture(
         json.dumps({"metadata": {"total_size": 128}, "weight_map": weight_map}, indent=2),
         encoding="utf-8",
     )
-    shard_names = sorted(set(weight_map.values()))
+    tensors_by_shard: dict[str, dict[str, torch.Tensor]] = {}
+    for idx, (tensor_name, shard_name) in enumerate(sorted(weight_map.items())):
+        tensors_by_shard.setdefault(shard_name, {})[tensor_name] = torch.full(
+            (2, 2), float(idx + 1), dtype=torch.float32
+        )
+    shard_names = sorted(tensors_by_shard.keys())
     if not create_all_shards:
         shard_names = shard_names[:1]
-        if len(set(weight_map.values())) == 1:
+        if len(tensors_by_shard) == 1:
             shard_names = []
     for shard_name in shard_names:
-        (merged_dir / shard_name).write_bytes(f"safetensors-shard:{shard_name}".encode("utf-8"))
+        _save_safetensors_file(tensors_by_shard[shard_name], merged_dir / shard_name)
     return merged_dir
 
 
@@ -742,3 +752,95 @@ def test_staged_resource_preflight_same_filesystem_increases_peak_and_enforces_c
         same_filesystem=True,
     )
     assert passed_same.peak_temp_disk_gb == pytest.approx(206.0)
+
+
+def test_verify_merged_multimodal_dir_rejects_zero_byte_truncated_and_header_mismatched_shards(
+    tmp_path: Path,
+) -> None:
+    # 1. Valid sharded safetensors dir passes verification & produces complete size_bytes + sha256 manifest.
+    valid_dir = _create_merged_multimodal_fixture(
+        tmp_path / "valid_sharded",
+        include_vision_weights=True,
+        create_all_shards=True,
+    )
+    verified = verify_merged_multimodal_dir(valid_dir)
+    assert verified.language_tensor_count == 3
+    assert verified.vision_tensor_count == 2
+    assert verified.shard_files_verified == [
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+    ]
+
+    manifest = build_directory_integrity_manifest(valid_dir)
+    assert "files_size_bytes" in manifest
+    assert "files_sha256" in manifest
+    assert "total_bytes" in manifest
+    assert "verified_at" in manifest
+    expected_rel_paths = sorted(
+        p.relative_to(valid_dir).as_posix()
+        for p in valid_dir.rglob("*")
+        if p.is_file() and p.name != MERGED_MANIFEST_FILENAME
+    )
+    assert sorted(manifest["files_size_bytes"].keys()) == expected_rel_paths
+    assert sorted(manifest["files_sha256"].keys()) == expected_rel_paths
+    assert manifest["total_bytes"] == sum((valid_dir / rel).stat().st_size for rel in expected_rel_paths)
+    for rel in expected_rel_paths:
+        raw = (valid_dir / rel).read_bytes()
+        assert manifest["files_size_bytes"][rel] == len(raw)
+        assert manifest["files_sha256"][rel] == _sha256_bytes(raw)
+    verify_directory_integrity_manifest(valid_dir, manifest)
+
+    # 2. 0-byte shard file with valid index.json MUST fail.
+    zero_byte_dir = _create_merged_multimodal_fixture(tmp_path / "zero_byte_shard")
+    (zero_byte_dir / "model-00002-of-00002.safetensors").write_bytes(b"")
+    with pytest.raises(MergeVerificationError, match=r"(?i)0-byte|empty|small|corrupt"):
+        verify_merged_multimodal_dir(zero_byte_dir)
+
+    # 3. Truncated shard file (valid header, truncated tensor payload bytes) MUST fail.
+    truncated_dir = _create_merged_multimodal_fixture(tmp_path / "truncated_shard")
+    shard2 = truncated_dir / "model-00002-of-00002.safetensors"
+    shard2.write_bytes(shard2.read_bytes()[:-4])
+    with pytest.raises(MergeVerificationError, match=r"(?i)offset|truncat|corrupt|size"):
+        verify_merged_multimodal_dir(truncated_dir)
+
+    # 4. Non-safetensors garbage shard bytes MUST fail.
+    garbage_dir = _create_merged_multimodal_fixture(tmp_path / "garbage_shard")
+    (garbage_dir / "model-00002-of-00002.safetensors").write_bytes(
+        b"safetensors-shard:model-00002-of-00002.safetensors"
+    )
+    with pytest.raises(MergeVerificationError, match=r"(?i)header|corrupt|safetensors"):
+        verify_merged_multimodal_dir(garbage_dir)
+
+    # 5. Valid safetensors shard missing a tensor mapped to it in weight_map MUST fail.
+    missing_tensor_dir = _create_merged_multimodal_fixture(tmp_path / "missing_tensor_in_shard")
+    _save_safetensors_file(
+        {"visual.blocks.0.attn.qkv.weight": torch.ones((2, 2), dtype=torch.float32)},
+        missing_tensor_dir / "model-00002-of-00002.safetensors",
+    )
+    with pytest.raises(MergeVerificationError, match=r"visual\.merger\.mlp\.0\.weight"):
+        verify_merged_multimodal_dir(missing_tensor_dir)
+
+    # 6. Single-file model.safetensors with truncated payload bytes MUST fail.
+    truncated_single_dir = _create_merged_multimodal_fixture(
+        tmp_path / "truncated_single",
+        use_single_safetensors=True,
+    )
+    single_file = truncated_single_dir / "model.safetensors"
+    single_file.write_bytes(single_file.read_bytes()[:-4])
+    with pytest.raises(MergeVerificationError, match=r"(?i)offset|truncat|corrupt|size"):
+        verify_merged_multimodal_dir(truncated_single_dir)
+
+    # 7. Directory manifest verification catches both size truncation AND same-size SHA256 corruption.
+    same_size_corrupt_dir = tmp_path / "same_size_corrupt"
+    shutil.copytree(valid_dir, same_size_corrupt_dir)
+    target_shard = same_size_corrupt_dir / "model-00001-of-00002.safetensors"
+    orig_bytes = bytearray(target_shard.read_bytes())
+    orig_bytes[-1] ^= 0xFF
+    target_shard.write_bytes(bytes(orig_bytes))
+    with pytest.raises(MergeVerificationError, match=r"(?i)sha256|mismatch"):
+        verify_directory_integrity_manifest(same_size_corrupt_dir, manifest)
+
+    target_shard.write_bytes(bytes(orig_bytes[:-1]))
+    with pytest.raises(MergeVerificationError, match=r"(?i)size|mismatch"):
+        verify_directory_integrity_manifest(same_size_corrupt_dir, manifest)
+

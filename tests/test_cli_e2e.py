@@ -22,7 +22,13 @@ from aiinfra.config_schema import ColabTrainPinsConfig, load_run_config, load_ya
 from aiinfra.data_pipeline.schema import CanonicalSample, ChatMessage, DatasetManifest
 from aiinfra.evaluation.compare import ModelEvalSnapshot, SelectionDecision
 from aiinfra.evaluation.runner import EvalReport
-from aiinfra.export.merger import verify_merged_multimodal_dir
+from aiinfra.export.merger import (
+    MERGED_MANIFEST_FILENAME,
+    MergeVerificationError,
+    build_directory_integrity_manifest,
+    verify_directory_integrity_manifest,
+    verify_merged_multimodal_dir,
+)
 from aiinfra.templates.qwen38 import OfflineQwen38Tokenizer, tokenize_sample_with_labels
 from aiinfra.training.backends import TrainableParamReport, UnslothBackend
 from aiinfra.training.manifest import RunManifest
@@ -2939,6 +2945,254 @@ def test_cli_export_syncs_and_verifies_drive_merged_bf16_and_cleans_local_stagin
     assert json.loads(res_keep.output)["export_report"]["merged_dir"] == str(
         export_keep / "merged_bf16"
     )
+
+
+def test_cli_export_drive_merged_sync_atomic_integrity_and_preserves_local_on_corruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Build a valid sharded multimodal base checkpoint (2 real safetensors shards).
+    base_dir = tmp_path / "base_qwen38_sharded"
+    base_dir.mkdir(parents=True)
+    (base_dir / "config.json").write_text('{"model_type":"qwen3_8"}', encoding="utf-8")
+    (base_dir / "tokenizer_config.json").write_text(
+        '{"chat_template":"{% for m in messages %}{{ m.content }}{% endfor %}"}',
+        encoding="utf-8",
+    )
+    (base_dir / "preprocessor_config.json").write_text(
+        '{"processor_class":"Qwen3_8Processor"}',
+        encoding="utf-8",
+    )
+    weight_map = {
+        "model.language_model.layers.0.linear_attn.in_proj_qkv.weight": "model-00001-of-00002.safetensors",
+        "visual.blocks.0.attn.qkv.weight": "model-00002-of-00002.safetensors",
+    }
+    (base_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": 32}, "weight_map": weight_map}, indent=2),
+        encoding="utf-8",
+    )
+    _save_safetensors_file(
+        {"model.language_model.layers.0.linear_attn.in_proj_qkv.weight": torch.ones((2, 2))},
+        base_dir / "model-00001-of-00002.safetensors",
+    )
+    _save_safetensors_file(
+        {"visual.blocks.0.attn.qkv.weight": torch.full((2, 2), 2.0)},
+        base_dir / "model-00002-of-00002.safetensors",
+    )
+    expected_source_manifest = build_directory_integrity_manifest(base_dir)
+
+    custom_drive = tmp_path / "custom_drive"
+    drive_ckpt_run = custom_drive / "checkpoints" / "qwen38_27b_official" / "sft_smoke"
+    local_ckpt = _create_valid_adapter_checkpoint(tmp_path / "local_ckpt" / "checkpoint-10", step=10)
+    sync_res = runner.invoke(
+        app,
+        [
+            "sync",
+            "--local-ckpt-dir",
+            str(local_ckpt),
+            "--drive-run-dir",
+            str(drive_ckpt_run),
+            "--step",
+            "10",
+        ],
+    )
+    assert sync_res.exit_code == 0, sync_res.output
+
+    llama_cpp_dir = tmp_path / "llama.cpp"
+    llama_cpp_dir.mkdir()
+    (llama_cpp_dir / "convert_hf_to_gguf.py").write_text("# stub\n", encoding="utf-8")
+    quantize_bin = llama_cpp_dir / "llama-quantize"
+    quantize_bin.write_text("# stub\n", encoding="utf-8")
+
+    def _fake_merge(base_model_dir: Path, adapter_dir: Path, output_dir: Path):
+        del adapter_dir
+        shutil.copytree(base_model_dir, output_dir, dirs_exist_ok=True)
+        return verify_merged_multimodal_dir(output_dir)
+
+    monkeypatch.setattr(cli_mod, "merge_lora_preserving_multimodal", _fake_merge)
+
+    corrupt_drive_during_export = {"target": None}
+    real_subprocess_run = subprocess.run
+
+    def _fake_subprocess_run(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if len(cmd) >= 2 and Path(cmd[0]).name == "git":
+            return subprocess.CompletedProcess(cmd, 0, stdout="b4812abc\n", stderr="")
+        if len(cmd) >= 4 and Path(cmd[1]).name == "convert_hf_to_gguf.py":
+            outfile = Path(cmd[cmd.index("--outfile") + 1])
+            outfile.parent.mkdir(parents=True, exist_ok=True)
+            if "--mmproj" in cmd:
+                outfile.write_bytes(b"MMPROJ-F16")
+            else:
+                outfile.write_bytes(b"INTERMEDIATE-F16-GGUF")
+                corrupt_target = corrupt_drive_during_export["target"]
+                if isinstance(corrupt_target, Path) and corrupt_target.is_file():
+                    raw = bytearray(corrupt_target.read_bytes())
+                    raw[-1] ^= 0xFF
+                    corrupt_target.write_bytes(bytes(raw))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd and Path(cmd[0]) == quantize_bin:
+            out_quant = Path(cmd[2])
+            out_quant.parent.mkdir(parents=True, exist_ok=True)
+            out_quant.write_bytes(f"QUANT-{cmd[3]}".encode("utf-8"))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return real_subprocess_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(cli_mod.subprocess, "run", _fake_subprocess_run)
+
+    # 1. Corrupt/truncated shard during Drive staging copy MUST fail loudly, NOT publish to Drive,
+    #    leave zero staging leftovers, and PRESERVE local work_dir/merged_bf16.
+    real_copytree = shutil.copytree
+
+    def _corrupting_copytree(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+        result = real_copytree(src, dst, *args, **kwargs)
+        dst_path = Path(dst)
+        if ".staging-" in dst_path.name:
+            shard2 = dst_path / "model-00002-of-00002.safetensors"
+            shard2.write_bytes(shard2.read_bytes()[:-4])
+        return result
+
+    work_corrupt_stage = tmp_path / "work_corrupt_stage"
+    export_corrupt_stage = tmp_path / "export_corrupt_stage"
+    with monkeypatch.context() as mp:
+        mp.setattr(cli_mod.shutil, "copytree", _corrupting_copytree)
+        res_corrupt = runner.invoke(
+            app,
+            [
+                "export",
+                "--export",
+                str(CONFIGS_DIR / "export" / "export_v1.yaml"),
+                "--drive-dir",
+                str(custom_drive),
+                "--work-dir",
+                str(work_corrupt_stage),
+                "--output-dir",
+                str(export_corrupt_stage),
+                "--base-model-dir",
+                str(base_dir),
+                "--llama-cpp-dir",
+                str(llama_cpp_dir),
+                "--host-ram-gb",
+                "128.0",
+                "--gpu-vram-gb",
+                "96.0",
+                "--temp-disk-free-gb",
+                "220.0",
+                "--drive-free-gb",
+                "220.0",
+            ],
+        )
+    assert res_corrupt.exit_code != 0
+    assert not (export_corrupt_stage / "merged_bf16").exists()
+    assert not list(export_corrupt_stage.glob("*.staging-*"))
+    assert (work_corrupt_stage / "merged_bf16").is_dir()
+    verify_directory_integrity_manifest(work_corrupt_stage / "merged_bf16", expected_source_manifest)
+
+    # 2. Same-size 1-byte bit-flip during Drive staging copy MUST also fail SHA256 verification
+    #    and preserve local merged_bf16.
+    def _bitflip_copy_hook(src: Path, dst: Path) -> None:
+        real_copytree(src, dst, dirs_exist_ok=True)
+        shard1 = dst / "model-00001-of-00002.safetensors"
+        mutated = bytearray(shard1.read_bytes())
+        mutated[-1] ^= 0x01
+        shard1.write_bytes(bytes(mutated))
+
+    export_bitflip = tmp_path / "export_bitflip"
+    with pytest.raises(MergeVerificationError, match=r"(?i)sha256|mismatch"):
+        cli_mod._sync_verified_merged_dir_to_drive(
+            work_corrupt_stage / "merged_bf16",
+            export_bitflip / "merged_bf16",
+            copy_hook=_bitflip_copy_hook,
+        )
+    assert not (export_bitflip / "merged_bf16").exists()
+    assert not list(export_bitflip.glob("*.staging-*"))
+    assert (work_corrupt_stage / "merged_bf16").is_dir()
+
+    # 3. Drive bit-rot occurring AFTER sync and BEFORE local cleanup MUST block local deletion!
+    work_post_rot = tmp_path / "work_post_rot"
+    export_post_rot = tmp_path / "export_post_rot"
+    corrupt_drive_during_export["target"] = (
+        export_post_rot / "merged_bf16" / "model-00002-of-00002.safetensors"
+    )
+    res_post_rot = runner.invoke(
+        app,
+        [
+            "export",
+            "--export",
+            str(CONFIGS_DIR / "export" / "export_v1.yaml"),
+            "--drive-dir",
+            str(custom_drive),
+            "--work-dir",
+            str(work_post_rot),
+            "--output-dir",
+            str(export_post_rot),
+            "--base-model-dir",
+            str(base_dir),
+            "--llama-cpp-dir",
+            str(llama_cpp_dir),
+            "--host-ram-gb",
+            "128.0",
+            "--gpu-vram-gb",
+            "96.0",
+            "--temp-disk-free-gb",
+            "220.0",
+            "--drive-free-gb",
+            "220.0",
+        ],
+    )
+    corrupt_drive_during_export["target"] = None
+    assert res_post_rot.exit_code != 0
+    assert (work_post_rot / "merged_bf16").is_dir()
+    verify_directory_integrity_manifest(work_post_rot / "merged_bf16", expected_source_manifest)
+
+    # 4. Clean sync replaces an incomplete prior Drive copy atomically, writes merged_manifest.json,
+    #    passes byte-level size & SHA256 checks, and permits safe local cleanup.
+    work_clean = tmp_path / "work_clean"
+    export_clean = tmp_path / "export_clean"
+    prior_incomplete = export_clean / "merged_bf16"
+    prior_incomplete.mkdir(parents=True)
+    (prior_incomplete / "model-00001-of-00002.safetensors").write_bytes(b"")
+
+    res_clean = runner.invoke(
+        app,
+        [
+            "export",
+            "--export",
+            str(CONFIGS_DIR / "export" / "export_v1.yaml"),
+            "--drive-dir",
+            str(custom_drive),
+            "--work-dir",
+            str(work_clean),
+            "--output-dir",
+            str(export_clean),
+            "--base-model-dir",
+            str(base_dir),
+            "--llama-cpp-dir",
+            str(llama_cpp_dir),
+            "--host-ram-gb",
+            "128.0",
+            "--gpu-vram-gb",
+            "96.0",
+            "--temp-disk-free-gb",
+            "220.0",
+            "--drive-free-gb",
+            "220.0",
+        ],
+    )
+    assert res_clean.exit_code == 0, res_clean.output
+    drive_merged_clean = export_clean / "merged_bf16"
+    assert drive_merged_clean.is_dir()
+    manifest_file = drive_merged_clean / MERGED_MANIFEST_FILENAME
+    assert manifest_file.is_file()
+    persisted_manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    assert persisted_manifest["files_size_bytes"] == expected_source_manifest["files_size_bytes"]
+    assert persisted_manifest["files_sha256"] == expected_source_manifest["files_sha256"]
+    assert persisted_manifest["total_bytes"] == expected_source_manifest["total_bytes"]
+    assert isinstance(persisted_manifest["verified_at"], str) and persisted_manifest["verified_at"]
+    verify_directory_integrity_manifest(drive_merged_clean, persisted_manifest)
+    verify_merged_multimodal_dir(drive_merged_clean)
+    assert not list(export_clean.glob("*.staging-*"))
+    assert not list(export_clean.glob("*.prior-*"))
+    assert not (work_clean / "merged_bf16").exists()
+
 
 
 
