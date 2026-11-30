@@ -354,7 +354,7 @@ def canonical_to_qwen38_messages(sample: CanonicalSample) -> list[dict[str, Any]
                 "role": "assistant",
                 "content": msg.content,
             }
-            if msg.thinking is not None and msg.thinking.strip():
+            if sample.enable_thinking and msg.thinking is not None and msg.thinking.strip():
                 entry["reasoning_content"] = msg.thinking
             if msg.tool_calls:
                 entry["tool_calls"] = [
@@ -631,6 +631,14 @@ class OfflineQwen38Tokenizer:
     def __len__(self) -> int:
         return self.vocab_size
 
+    def convert_tokens_to_ids(
+        self, tokens: str | Sequence[str]
+    ) -> int | list[int | None] | None:
+        """Convert token string(s) to deterministic OfflineQwen38Tokenizer IDs."""
+        if isinstance(tokens, str):
+            return _TOKEN_TO_ID.get(tokens)
+        return [_TOKEN_TO_ID.get(tok) for tok in tokens]
+
     def batch_decode(
         self, sequences: Sequence[Sequence[int]], skip_special_tokens: bool = False
     ) -> list[str]:
@@ -731,6 +739,145 @@ def _unwrap_sequence(seq: Any) -> list[int]:
     return [int(x) for x in seq]
 
 
+def _template_supports_generation_mask(tokenizer: Any) -> bool:
+    """Return True unless tokenizer carries an explicit chat_template lacking `{% generation %}`."""
+    chat_template = getattr(tokenizer, "chat_template", None)
+    if isinstance(chat_template, str):
+        return "{% generation %}" in chat_template
+    if isinstance(chat_template, Mapping):
+        return any(
+            isinstance(tmpl, str) and "{% generation %}" in tmpl
+            for tmpl in chat_template.values()
+        )
+    return True
+
+
+def _safe_decode_token(tokenizer: Any, token_id: int) -> str | None:
+    decode_fn = getattr(tokenizer, "decode", None)
+    if not callable(decode_fn):
+        return None
+    try:
+        decoded = decode_fn([token_id], skip_special_tokens=False)
+    except TypeError:
+        try:
+            decoded = decode_fn([token_id])
+        except Exception:
+            return None
+    except Exception:
+        return None
+    return decoded if isinstance(decoded, str) else None
+
+
+def _encode_text_ids(tokenizer: Any, text: str) -> list[int] | None:
+    encode_fn = getattr(tokenizer, "encode", None)
+    if callable(encode_fn):
+        try:
+            return _encode_plain(encode_fn, text)
+        except Exception:
+            return None
+    if callable(tokenizer):
+        try:
+            out = tokenizer(text, add_special_tokens=False)
+            if isinstance(out, Mapping) and "input_ids" in out:
+                return _unwrap_sequence(out["input_ids"])
+        except Exception:
+            return None
+    return None
+
+
+def _resolve_chatml_special_token_id(tokenizer: Any, token: str) -> int | None:
+    """Resolve exact ChatML special token ID (`<|im_start|>`, `<|im_end|>`) if exposed."""
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    convert_fn = getattr(tokenizer, "convert_tokens_to_ids", None)
+    if callable(convert_fn):
+        try:
+            tid = convert_fn(token)
+        except Exception:
+            tid = None
+        if (
+            isinstance(tid, int)
+            and not isinstance(tid, bool)
+            and tid >= 0
+            and tid != unk_id
+        ):
+            decoded = _safe_decode_token(tokenizer, tid)
+            if decoded is None or decoded == token:
+                return tid
+
+    encoded = _encode_text_ids(tokenizer, token)
+    if encoded is not None and len(encoded) == 1:
+        tid = encoded[0]
+        if tid >= 0 and tid != unk_id:
+            decoded = _safe_decode_token(tokenizer, tid)
+            if decoded == token:
+                return tid
+    return None
+
+
+def _compute_chatml_assistant_mask(
+    input_ids: Sequence[int], tokenizer: Any
+) -> list[int] | None:
+    """Compute assistant-only supervision mask via exact ChatML special-token boundaries."""
+    im_start_id = _resolve_chatml_special_token_id(tokenizer, "<|im_start|>")
+    im_end_id = _resolve_chatml_special_token_id(tokenizer, "<|im_end|>")
+    if im_start_id is None or im_end_id is None:
+        return None
+
+    full_header = _encode_text_ids(tokenizer, "<|im_start|>assistant\n")
+    if full_header and full_header[0] == im_start_id and len(full_header) >= 2:
+        header_ids = full_header
+    else:
+        role_nl = _encode_text_ids(tokenizer, "assistant\n")
+        if not role_nl:
+            return None
+        header_ids = [im_start_id, *role_nl]
+
+    newline_ids = _encode_text_ids(tokenizer, "\n") or []
+    ids = [int(x) for x in input_ids]
+    mask = [0] * len(ids)
+    header_len = len(header_ids)
+    nl_len = len(newline_ids)
+    n = len(ids)
+    pos = 0
+
+    while pos < n:
+        if ids[pos] != im_start_id:
+            pos += 1
+            continue
+
+        if ids[pos : pos + header_len] == header_ids:
+            body_start = pos + header_len
+            try:
+                end_pos = ids.index(im_end_id, body_start)
+            except ValueError:
+                for k in range(body_start, n):
+                    if ids[k] == im_start_id:
+                        pos = k
+                        break
+                    mask[k] = 1
+                else:
+                    pos = n
+                continue
+
+            sup_end = end_pos + 1
+            if nl_len > 0 and ids[sup_end : sup_end + nl_len] == newline_ids:
+                sup_end += nl_len
+            for k in range(body_start, sup_end):
+                mask[k] = 1
+            pos = sup_end
+        else:
+            try:
+                end_pos = ids.index(im_end_id, pos + 1)
+            except ValueError:
+                pos += 1
+                continue
+            pos = end_pos + 1
+            if nl_len > 0 and ids[pos : pos + nl_len] == newline_ids:
+                pos += nl_len
+
+    return mask
+
+
 def _tokenize_with_apply_chat_template(
     sample: CanonicalSample, tokenizer: Any
 ) -> tuple[list[int], list[int], list[int]] | None:
@@ -739,26 +886,30 @@ def _tokenize_with_apply_chat_template(
         return None
 
     qwen_messages = canonical_to_qwen38_messages(sample)
+    use_template_mask = _template_supports_generation_mask(tokenizer)
+    kwargs: dict[str, Any] = {
+        "tools": sample.tools or None,
+        "tokenize": True,
+        "add_generation_prompt": False,
+        "enable_thinking": sample.enable_thinking,
+        "return_dict": True,
+    }
+    if use_template_mask:
+        kwargs["return_assistant_tokens_mask"] = True
+
     try:
-        templated = apply_fn(
-            qwen_messages,
-            tools=sample.tools or None,
-            tokenize=True,
-            add_generation_prompt=False,
-            enable_thinking=sample.enable_thinking,
-            return_assistant_tokens_mask=True,
-            return_dict=True,
-        )
+        templated = apply_fn(qwen_messages, **kwargs)
     except TypeError:
-        return None
+        if use_template_mask:
+            kwargs.pop("return_assistant_tokens_mask", None)
+            try:
+                templated = apply_fn(qwen_messages, **kwargs)
+            except TypeError:
+                return None
+        else:
+            return None
 
     if not isinstance(templated, Mapping) or "input_ids" not in templated:
-        return None
-
-    mask_raw = templated.get("assistant_masks")
-    if mask_raw is None:
-        mask_raw = templated.get("assistant_tokens_mask")
-    if mask_raw is None:
         return None
 
     input_ids = _unwrap_sequence(templated["input_ids"])
@@ -766,7 +917,33 @@ def _tokenize_with_apply_chat_template(
     attention_mask = (
         _unwrap_sequence(attention_raw) if attention_raw is not None else [1] * len(input_ids)
     )
-    assistant_mask = _unwrap_sequence(mask_raw)
+
+    has_assistant_turn = any(msg.role == "assistant" for msg in sample.messages)
+    assistant_mask: list[int] | None = None
+
+    if use_template_mask:
+        mask_raw = templated.get("assistant_masks")
+        if mask_raw is None:
+            mask_raw = templated.get("assistant_tokens_mask")
+        if mask_raw is not None:
+            candidate_mask = _unwrap_sequence(mask_raw)
+            if len(candidate_mask) != len(input_ids):
+                raise ValueError(
+                    "Tokenizer apply_chat_template returned mismatched lengths: "
+                    f"input_ids={len(input_ids)}, attention_mask={len(attention_mask)}, "
+                    f"assistant_masks={len(candidate_mask)}"
+                )
+            if not has_assistant_turn or any(m == 1 for m in candidate_mask):
+                assistant_mask = candidate_mask
+
+    if assistant_mask is None:
+        computed_mask = _compute_chatml_assistant_mask(input_ids, tokenizer)
+        if computed_mask is None:
+            return None
+        if has_assistant_turn and not any(m == 1 for m in computed_mask):
+            return None
+        assistant_mask = computed_mask
+
     if not (len(input_ids) == len(attention_mask) == len(assistant_mask)):
         raise ValueError(
             "Tokenizer apply_chat_template returned mismatched lengths: "

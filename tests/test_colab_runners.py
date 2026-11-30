@@ -22,6 +22,7 @@ from aiinfra.colab_runners import (
     HardwareProbe,
     build_colab_cli_commands,
     build_colab_notebook_dict,
+    build_remote_exec_stdin,
     generate_colab_notebook,
     load_colab_pip_install_specs,
     probe_hardware,
@@ -737,3 +738,206 @@ def test_cpu_torch_strictly_isolated_to_dev_and_colab_paths_consume_cuda_pins_ve
     )
     with pytest.raises(ValueError, match="CPU"):
         load_colab_pip_install_specs(bad_pins)
+
+
+def test_drive_corrupt_snapshot_quarantined_and_republished_while_healthy_stays_immutable(
+    tmp_path: Path,
+) -> None:
+    drive_run_dir = tmp_path / "drive" / "checkpoints" / "qwen38_27b_official" / "sft_short_compare"
+    local_2 = _create_valid_adapter_checkpoint(tmp_path / "local" / "checkpoint-2", b"step-2-weights")
+    local_4_bad = _create_valid_adapter_checkpoint(tmp_path / "local" / "checkpoint-4-old", b"step-4-v1")
+    local_4_new = _create_valid_adapter_checkpoint(tmp_path / "local" / "checkpoint-4-new", b"step-4-v2")
+
+    snap_2 = sync_checkpoint_to_drive(
+        local_ckpt_dir=local_2,
+        drive_run_dir=drive_run_dir,
+        base_repo_id="Qwen/Qwen3.8-27B",
+        base_revision=VALID_BASE_REV,
+        config_sha256=VALID_CFG_SHA,
+        dataset_sha256=VALID_DS_SHA,
+        step=2,
+    )
+    snap_4 = sync_checkpoint_to_drive(
+        local_ckpt_dir=local_4_bad,
+        drive_run_dir=drive_run_dir,
+        base_repo_id="Qwen/Qwen3.8-27B",
+        base_revision=VALID_BASE_REV,
+        config_sha256=VALID_CFG_SHA,
+        dataset_sha256=VALID_DS_SHA,
+        step=4,
+    )
+
+    # Corrupt checkpoint-4 on Drive (flip bytes in adapter_model.safetensors).
+    (snap_4 / "adapter_model.safetensors").write_bytes(b"CORRUPTED-DRIVE-BYTES")
+
+    # 1. resolve_and_verify_checkpoint falls back to healthy checkpoint-2.
+    fallback = resolve_and_verify_checkpoint(
+        drive_run_dir=drive_run_dir,
+        expected_base_revision=VALID_BASE_REV,
+        expected_config_sha256=VALID_CFG_SHA,
+        expected_dataset_sha256=VALID_DS_SHA,
+    )
+    assert fallback == snap_2
+
+    # 2. Republishing new checkpoint-4 succeeds and quarantines corrupt checkpoint-4 as corrupt-checkpoint-4-*.
+    republished_4 = sync_checkpoint_to_drive(
+        local_ckpt_dir=local_4_new,
+        drive_run_dir=drive_run_dir,
+        base_repo_id="Qwen/Qwen3.8-27B",
+        base_revision=VALID_BASE_REV,
+        config_sha256=VALID_CFG_SHA,
+        dataset_sha256=VALID_DS_SHA,
+        step=4,
+    )
+    assert republished_4 == drive_run_dir / "checkpoint-4"
+    assert (republished_4 / "adapter_model.safetensors").read_bytes() == b"step-4-v2"
+
+    quarantined = [
+        p
+        for p in drive_run_dir.iterdir()
+        if p.is_dir() and p.name.startswith("corrupt-checkpoint-4-")
+    ]
+    assert len(quarantined) == 1
+    assert (quarantined[0] / "adapter_model.safetensors").read_bytes() == b"CORRUPTED-DRIVE-BYTES"
+
+    # 3. resolve_and_verify_checkpoint resolves new healthy checkpoint-4 and ignores corrupt-checkpoint-*.
+    resolved_after = resolve_and_verify_checkpoint(
+        drive_run_dir=drive_run_dir,
+        expected_base_revision=VALID_BASE_REV,
+        expected_config_sha256=VALID_CFG_SHA,
+        expected_dataset_sha256=VALID_DS_SHA,
+    )
+    assert resolved_after == republished_4
+
+    # 4. Re-syncing healthy immutable checkpoint-4 STILL raises CheckpointVerificationError.
+    with pytest.raises(CheckpointVerificationError, match="Refusing to overwrite immutable Drive snapshot"):
+        sync_checkpoint_to_drive(
+            local_ckpt_dir=local_4_new,
+            drive_run_dir=drive_run_dir,
+            base_repo_id="Qwen/Qwen3.8-27B",
+            base_revision=VALID_BASE_REV,
+            config_sha256=VALID_CFG_SHA,
+            dataset_sha256=VALID_DS_SHA,
+            step=4,
+        )
+
+
+def test_cli_launcher_repo_bootstrap_clones_checks_out_and_installs_editable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin_repo = tmp_path / "origin_repo"
+    origin_repo.mkdir()
+    subprocess.run(["git", "init"], cwd=origin_repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=origin_repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=origin_repo, check=True, capture_output=True)
+    (origin_repo / "marker.txt").write_text("rev1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "marker.txt"], cwd=origin_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "rev1"], cwd=origin_repo, check=True, capture_output=True)
+    commit1 = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=origin_repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    (origin_repo / "marker.txt").write_text("rev2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "marker.txt"], cwd=origin_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "rev2"], cwd=origin_repo, check=True, capture_output=True)
+    commit2 = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=origin_repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert commit1 != commit2
+
+    # Reject mutable refs and half-specified repo/commit pairs.
+    with pytest.raises(ValueError, match="immutable"):
+        build_colab_cli_commands(
+            gpu="G4",
+            session="bad-ref",
+            drive_mount_path="/content/drive",
+            remote_python_cmd="python -m aiinfra.cli preflight",
+            repo_url=str(origin_repo),
+            git_commit="main",
+        )
+    with pytest.raises(ValueError, match="immutable"):
+        build_remote_exec_stdin(
+            "python -m aiinfra.cli preflight",
+            repo_url=str(origin_repo),
+            git_commit="HEAD",
+        )
+    with pytest.raises(ValueError, match="together"):
+        build_colab_cli_commands(
+            gpu="G4",
+            session="missing-commit",
+            drive_mount_path="/content/drive",
+            remote_python_cmd="python -m aiinfra.cli preflight",
+            repo_url=str(origin_repo),
+            git_commit=None,
+        )
+
+    work_dir = tmp_path / "colab_work"
+    cmds = build_colab_cli_commands(
+        gpu="G4",
+        session="boot-sess",
+        drive_mount_path="/content/drive",
+        remote_python_cmd="python -m aiinfra.cli preflight",
+        repo_url=str(origin_repo),
+        git_commit=commit1,
+        work_dir=str(work_dir),
+    )
+    exec_cmd = cmds[-1]
+    assert f"AIINFRA_REPO_URL={origin_repo}" in exec_cmd
+    assert f"AIINFRA_GIT_COMMIT={commit1}" in exec_cmd
+    assert f"AIINFRA_WORK_DIR={work_dir}" in exec_cmd
+
+    stdin_script = build_remote_exec_stdin(
+        "python -c \"import pathlib; print('CWD_MARKER=' + pathlib.Path('marker.txt').read_text().strip())\"",
+        repo_url=str(origin_repo),
+        git_commit=commit1,
+        work_dir=str(work_dir),
+    )
+    compile(stdin_script, "<remote_exec>", "exec")
+    assert "http.https://github.com/.extraheader" in stdin_script
+    assert "--no-deps" in stdin_script
+    assert "os.chdir" in stdin_script
+
+    # Execute generated bootstrap script in-process against real local git repo, intercepting only `pip install`.
+    recorded_pip: list[list[str]] = []
+    recorded_final: list[tuple[list[str], Path]] = []
+    real_run = subprocess.run
+
+    def _intercept_pip(cmd: list[str], *args, **kwargs):
+        if len(cmd) >= 4 and cmd[1:4] == ["-m", "pip", "install"]:
+            recorded_pip.append(list(cmd))
+            return SimpleNamespace(returncode=0)
+        if cmd and cmd[0] == "python":
+            recorded_final.append((list(cmd), Path.cwd()))
+            return SimpleNamespace(returncode=0)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setenv("AIINFRA_REPO_URL", str(origin_repo))
+    monkeypatch.setenv("AIINFRA_GIT_COMMIT", commit1)
+    monkeypatch.setenv("AIINFRA_WORK_DIR", str(work_dir))
+    monkeypatch.setenv("AIINFRA_CMD", "python -m aiinfra.cli preflight")
+    monkeypatch.setenv("GITHUB_TOKEN", "secret_test_token_never_persisted")
+    monkeypatch.setattr(subprocess, "run", _intercept_pip)
+
+    saved_cwd = Path.cwd()
+    try:
+        exec(compile(stdin_script, "<remote_exec>", "exec"), {})
+    finally:
+        monkeypatch.undo()
+        import os
+
+        os.chdir(saved_cwd)
+
+    cloned_repo = work_dir / "AIInfra"
+    assert (cloned_repo / ".git").is_dir()
+    assert (cloned_repo / "marker.txt").read_text(encoding="utf-8") == "rev1\n"
+    head_out = subprocess.run(
+        ["git", "-C", str(cloned_repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert head_out == commit1
+    git_config_text = (cloned_repo / ".git" / "config").read_text(encoding="utf-8")
+    assert "secret_test_token_never_persisted" not in git_config_text
+    assert recorded_pip == [[sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-e", str(cloned_repo)]]
+    assert recorded_final == [(["python", "-m", "aiinfra.cli", "preflight"], cloned_repo)]

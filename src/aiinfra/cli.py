@@ -42,6 +42,8 @@ from aiinfra.colab_runners.notebook_gen import (
     generate_colab_notebook,
 )
 from aiinfra.config_schema import (
+    FULL_COMMIT_SHA_RE,
+    IMMUTABLE_SHA_RE,
     ColabTrainPinsConfig,
     DataMixConfig,
     EvalConfig,
@@ -169,11 +171,27 @@ def _resolve_dataset_sha256(
 
 
 def _default_work_dir(config: RunConfig) -> Path:
-    return Path(config.storage.temp_work_root) / "runs" / config.stage.run_name
+    return Path(config.storage.temp_work_root) / "runs" / config.model.name / config.stage.run_name
 
 
 def _default_drive_run_dir(config: RunConfig) -> Path:
-    return Path(config.storage.drive_root) / "checkpoints" / config.stage.run_name
+    return Path(config.storage.drive_root) / "checkpoints" / config.model.name / config.stage.run_name
+
+
+def _resolve_local_git_head_sha(repo_root: Path | None = None) -> str:
+    root = repo_root if repo_root is not None else _default_repo_root()
+    proc = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    sha = proc.stdout.strip() if proc.returncode == 0 else ""
+    if not re.fullmatch(FULL_COMMIT_SHA_RE, sha):
+        raise ValueError(
+            "Unable to resolve 40-char local git HEAD SHA; pass --git-commit explicitly."
+        )
+    return sha
 
 
 def _load_run_cfg_from_flags(
@@ -804,6 +822,7 @@ def preflight_cmd(
 
 @app.command("prepare-data")
 def prepare_data_cmd(
+    model: Path = typer.Option(_DEFAULT_MODEL, "--model", help="ModelConfig YAML path."),
     data: Path = typer.Option(_DEFAULT_DATA, "--data", help="DataMixConfig YAML path."),
     stage: Path = typer.Option(_DEFAULT_STAGE, "--stage", help="StageConfig YAML path."),
     output_dir: Path = typer.Option(
@@ -815,9 +834,15 @@ def prepare_data_cmd(
     verify_revisions: bool = typer.Option(
         False, "--verify-revisions", help="Require every source to have revision_verified=True."
     ),
+    offline_tokenizer: bool = typer.Option(
+        False,
+        "--offline-tokenizer",
+        help="Use OfflineQwen38Tokenizer instead of loading HF AutoTokenizer for length counting.",
+    ),
 ) -> None:
     """Load configured sources (or local fixtures), deduplicate, split by group, and write dataset_manifest.json."""
     try:
+        model_cfg = load_yaml_model(_resolve_repo_path(model), ModelConfig)
         data_cfg = load_yaml_model(_resolve_repo_path(data), DataMixConfig)
         stage_cfg = load_yaml_model(_resolve_repo_path(stage), StageConfig)
         if verify_revisions:
@@ -826,22 +851,60 @@ def prepare_data_cmd(
                 raise ValueError(
                     f"Sources with revision_verified=False under --verify-revisions: {unverified}"
                 )
-        if fixture_dir is None:
-            for src in data_cfg.sources:
-                if not src.repo_id.startswith("local/"):
-                    assert_source_verified_for_live_download(src)
+
         is_offline_fixture = fixture_dir is not None or (
             bool(data_cfg.sources) and all(src.repo_id.startswith("local/") for src in data_cfg.sources)
         )
+        use_real_hf_tokenizer = (not is_offline_fixture) and (not offline_tokenizer)
+
+        if fixture_dir is None:
+            if use_real_hf_tokenizer:
+                prep_run_cfg = RunConfig(
+                    model=model_cfg,
+                    hardware=HardwareConfig(
+                        name="prepare_data",
+                        gpu_type="G4",
+                        precision="bf16",
+                        min_vram_gb=1.0,
+                        min_host_ram_gb=1.0,
+                        min_temp_disk_gb=1.0,
+                    ),
+                    storage=StorageConfig(),
+                    data=data_cfg,
+                    stage=stage_cfg,
+                )
+                assert_verified_for_live_run(
+                    prep_run_cfg,
+                    check_model=True,
+                    check_data=True,
+                )
+            else:
+                for src in data_cfg.sources:
+                    if not src.repo_id.startswith("local/"):
+                        assert_source_verified_for_live_download(src)
+
         execution_mode = "offline_fixture" if is_offline_fixture else "live"
         if is_offline_fixture:
             logger.info("prepare-data running in offline fixture mode (fixture_dir=%s)", fixture_dir)
+
+        if use_real_hf_tokenizer:
+            from transformers import AutoTokenizer  # Lazy import so offline mode needs no HF load
+
+            loaded_tok = AutoTokenizer.from_pretrained(
+                model_cfg.repo_id,
+                revision=model_cfg.revision,
+            )
+            tokenizer: Any = extract_text_tokenizer(loaded_tok)
+            tokenizer_mode = "real_hf_tokenizer"
+        else:
+            tokenizer = OfflineQwen38Tokenizer()
+            tokenizer_mode = "offline_test_tokenizer"
+
         samples = _load_samples_for_mix(data_cfg, fixture_dir=fixture_dir)
-        tokenizer = OfflineQwen38Tokenizer()
         manifest = build_datasets(
             samples=samples,
             config=data_cfg,
-            token_counter=lambda sample: len(tokenizer.encode(render_qwen38_text(sample)[0])),
+            token_counter=lambda sample: _count_sample_tokens(sample, tokenizer),
             max_seq_length=stage_cfg.max_seq_length,
             output_dir=output_dir,
         )
@@ -853,6 +916,8 @@ def prepare_data_cmd(
         json.dumps(
             {
                 "execution_mode": execution_mode,
+                "tokenizer_mode": tokenizer_mode,
+                "model_name": model_cfg.name,
                 "output_dir": str(output_dir),
                 "manifest": manifest.model_dump(),
             },
@@ -1038,14 +1103,35 @@ def train_cmd(
             train_samples = _load_jsonl_samples(prep_dir / "train.jsonl")
             val_samples = _load_jsonl_samples(prep_dir / "val.jsonl")
 
-        train_examples = [
+        raw_train_examples = [
             tokenize_sample_with_labels(s, processor, run_cfg.stage.max_seq_length)
             for s in train_samples
         ]
-        val_examples = [
+        train_examples = [ex for ex in raw_train_examples if not ex.truncated]
+        dropped_train = len(raw_train_examples) - len(train_examples)
+        if dropped_train > 0:
+            logger.warning(
+                "Dropped %d overlength training example(s) exceeding max_seq_length=%d (never truncating).",
+                dropped_train,
+                run_cfg.stage.max_seq_length,
+            )
+        if not train_examples:
+            raise ValueError(
+                f"Zero non-truncated training examples remain after filtering max_seq_length={run_cfg.stage.max_seq_length}"
+            )
+
+        raw_val_examples = [
             tokenize_sample_with_labels(s, processor, run_cfg.stage.max_seq_length)
             for s in val_samples
         ]
+        val_examples = [ex for ex in raw_val_examples if not ex.truncated]
+        dropped_val = len(raw_val_examples) - len(val_examples)
+        if dropped_val > 0:
+            logger.warning(
+                "Dropped %d overlength validation example(s) exceeding max_seq_length=%d (never truncating).",
+                dropped_val,
+                run_cfg.stage.max_seq_length,
+            )
     except Exception as exc:
         typer.echo(f"Failed preparing training examples: {exc}", err=True)
         raise typer.Exit(code=1) from exc
@@ -1137,7 +1223,7 @@ def sync_cmd(
     drive_run_dir: Path | None = typer.Option(
         None,
         "--drive-run-dir",
-        help="Target Drive checkpoint directory (defaults to <drive_root>/checkpoints/<run_name>).",
+        help="Target Drive checkpoint directory (defaults to <drive_root>/checkpoints/<model_name>/<run_name>).",
     ),
     work_dir: Path | None = typer.Option(
         None, "--work-dir", help="Work directory used to auto-discover checkpoints."
@@ -1282,7 +1368,7 @@ def restore_cmd(
     drive_run_dir: Path | None = typer.Option(
         None,
         "--drive-run-dir",
-        help="Drive checkpoint directory (defaults to <drive_root>/checkpoints/<run_name>).",
+        help="Drive checkpoint directory (defaults to <drive_root>/checkpoints/<model_name>/<run_name>).",
     ),
     dataset_manifest: Path | None = typer.Option(
         None, "--dataset-manifest", help="Optional dataset_manifest.json path for SHA256 verification."
@@ -1605,7 +1691,7 @@ def export_cmd(
     resolved_adapter = adapter_dir
     if resolved_adapter is None:
         resolved_adapter = resolve_and_verify_checkpoint(
-            drive_run_dir=resolved_drive / "checkpoints" / run_cfg.stage.run_name,
+            drive_run_dir=resolved_drive / "checkpoints" / run_cfg.model.name / run_cfg.stage.run_name,
             expected_base_revision=run_cfg.model.revision,
             expected_config_sha256=_compute_config_sha256(run_cfg),
             expected_dataset_sha256=resolved_dataset_sha256,
@@ -1618,7 +1704,9 @@ def export_cmd(
         raise typer.Exit(code=1)
 
     target_merged = merged_dir or (resolved_work / "merged_bf16")
-    target_export = output_dir or (resolved_drive / "exports" / run_cfg.stage.run_name)
+    target_export = output_dir or (
+        resolved_drive / "exports" / run_cfg.model.name / run_cfg.stage.run_name
+    )
 
     try:
         merge_res = merge_lora_preserving_multimodal(
@@ -1713,6 +1801,16 @@ def colab_launch_cmd(
         "--pins",
         help="Pinned Colab CUDA dependency YAML.",
     ),
+    repo_url: str = typer.Option(
+        "https://github.com/Maximora-byte/AIInfra.git",
+        "--repo-url",
+        help="Git repository URL cloned on the Colab VM.",
+    ),
+    git_commit: str | None = typer.Option(
+        None,
+        "--git-commit",
+        help="Immutable Git commit SHA checked out on Colab (defaults to local git HEAD 40-char SHA).",
+    ),
     dry_run: bool = typer.Option(
         True,
         "--dry-run/--execute",
@@ -1729,6 +1827,15 @@ def colab_launch_cmd(
             stage=stage,
         )
         assert_verified_for_live_run(run_cfg, check_model=True, check_data=True)
+        resolved_commit = (
+            git_commit.strip() if git_commit is not None else _resolve_local_git_head_sha()
+        )
+        if not re.fullmatch(IMMUTABLE_SHA_RE, resolved_commit):
+            raise ValueError(
+                f"--git-commit must be an immutable lowercase hex SHA matching {IMMUTABLE_SHA_RE}; "
+                f"got {resolved_commit!r}"
+            )
+        remote_work_dir = run_cfg.storage.temp_work_root
         commands = build_colab_cli_commands(
             gpu=run_cfg.hardware.gpu_type,
             session=session,
@@ -1738,11 +1845,19 @@ def colab_launch_cmd(
             high_mem=high_mem,
             max_retries=DEFAULT_MAX_RETRIES,
             pins_path=_resolve_repo_path(pins),
+            repo_url=repo_url,
+            git_commit=resolved_commit,
+            work_dir=remote_work_dir,
         )
         exec_stdin = (
             None
             if remote_cmd.strip().endswith((".py", ".ipynb"))
-            else build_remote_exec_stdin(remote_cmd)
+            else build_remote_exec_stdin(
+                remote_cmd,
+                repo_url=repo_url,
+                git_commit=resolved_commit,
+                work_dir=remote_work_dir,
+            )
         )
     except Exception as exc:
         typer.echo(f"colab-launch failed: {exc}", err=True)
@@ -1751,6 +1866,9 @@ def colab_launch_cmd(
     payload = {
         "mode": "dry_run" if dry_run else "execute",
         "max_retries": DEFAULT_MAX_RETRIES,
+        "repo_url": repo_url.strip(),
+        "git_commit": resolved_commit,
+        "work_dir": remote_work_dir,
         "commands": commands,
         "command_strings": [shlex.join(cmd) for cmd in commands],
         "exec_stdin": exec_stdin,

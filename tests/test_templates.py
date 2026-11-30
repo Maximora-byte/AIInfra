@@ -798,3 +798,261 @@ def test_tool_arg_value_equivalent_and_xml_scalar_string_roundtrip() -> None:
     roundtrip_errors, parsed_count = _check_xml_roundtrip(sample, corrupted_rendered, spans)
     assert parsed_count == 1
     assert any("round-trip mismatch" in err for err in roundtrip_errors)
+
+
+def test_mock_all_zero_assistant_masks_recovered_via_chatml_token_ids_and_offset_fallback() -> None:
+    base_tok = OfflineQwen38Tokenizer()
+    sample = _make_sample(
+        sample_id="zero-mask-recovery",
+        enable_thinking=True,
+        messages=[
+            ChatMessage(role="system", content="SYS_SECRET"),
+            ChatMessage(role="user", content="USER_SECRET"),
+            ChatMessage(
+                role="assistant",
+                content="FINAL_ANS",
+                thinking="STEP_REASONING",
+            ),
+        ],
+    )
+
+    class _ZeroMaskChatMLTokenizer:
+        pad_token_id = base_tok.pad_token_id
+        eos_token_id = base_tok.eos_token_id
+        chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}"
+
+        def __init__(self) -> None:
+            self.saw_return_assistant_mask_true = False
+
+        def convert_tokens_to_ids(self, tok_str: str):
+            return base_tok.convert_tokens_to_ids(tok_str)
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return base_tok.encode(text, add_special_tokens=add_special_tokens)
+
+        def decode(self, token_ids: list[int], skip_special_tokens: bool = False) -> str:
+            return base_tok.decode(token_ids, skip_special_tokens=skip_special_tokens)
+
+        def apply_chat_template(
+            self,
+            messages,
+            *,
+            tools=None,
+            tokenize=True,
+            add_generation_prompt=False,
+            enable_thinking=True,
+            return_assistant_tokens_mask=False,
+            return_dict=False,
+        ):
+            if return_assistant_tokens_mask:
+                self.saw_return_assistant_mask_true = True
+            out = base_tok.apply_chat_template(
+                messages,
+                tools=tools,
+                tokenize=tokenize,
+                add_generation_prompt=add_generation_prompt,
+                enable_thinking=enable_thinking,
+                return_assistant_tokens_mask=return_assistant_tokens_mask,
+                return_dict=return_dict,
+            )
+            if isinstance(out, dict):
+                out["assistant_masks"] = [0] * len(out["input_ids"])
+            return out
+
+    # Case A: explicit .chat_template without {% generation %} skips return_assistant_tokens_mask=True
+    tok_with_tmpl = _ZeroMaskChatMLTokenizer()
+    ex_a = tokenize_sample_with_labels(sample, tok_with_tmpl, max_seq_length=1024)
+    assert tok_with_tmpl.saw_return_assistant_mask_true is False
+    assert ex_a.supervised_token_count > 0
+    sup_a = tok_with_tmpl.decode([t for t, l in zip(ex_a.input_ids, ex_a.labels) if l != -100])
+    masked_a = tok_with_tmpl.decode([t for t, l in zip(ex_a.input_ids, ex_a.labels) if l == -100])
+    assert "SYS_SECRET" in masked_a and "SYS_SECRET" not in sup_a
+    assert "USER_SECRET" in masked_a and "USER_SECRET" not in sup_a
+    assert "<|im_start|>assistant\n" not in sup_a
+    assert "STEP_REASONING" in sup_a and "FINAL_ANS" in sup_a and "<|im_end|>" in sup_a
+
+    # Case B: mock without .chat_template returning all-zero assistant_masks MUST never emit all -100
+    tok_no_tmpl = _ZeroMaskChatMLTokenizer()
+    tok_no_tmpl.chat_template = None  # type: ignore[assignment]
+    ex_b = tokenize_sample_with_labels(sample, tok_no_tmpl, max_seq_length=1024)
+    assert tok_no_tmpl.saw_return_assistant_mask_true is True
+    assert ex_b.supervised_token_count == ex_a.supervised_token_count
+    assert ex_b.labels == ex_a.labels
+
+    # Case C: tokenizer lacking ChatML special token IDs falls back to _tokenize_with_offsets_fallback
+    class _NoSpecialTokenTokenizer:
+        pad_token_id = 0
+        eos_token_id = 1
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            del add_special_tokens
+            return [ord(ch) + 10 for ch in text]
+
+        def decode(self, token_ids: list[int], skip_special_tokens: bool = False) -> str:
+            del skip_special_tokens
+            return "".join(chr(tid - 10) for tid in token_ids)
+
+        def apply_chat_template(
+            self,
+            messages,
+            *,
+            tools=None,
+            tokenize=True,
+            add_generation_prompt=False,
+            enable_thinking=True,
+            return_assistant_tokens_mask=False,
+            return_dict=False,
+        ):
+            rendered = base_tok.apply_chat_template(
+                messages,
+                tools=tools,
+                tokenize=False,
+                add_generation_prompt=add_generation_prompt,
+                enable_thinking=enable_thinking,
+            )
+            if not tokenize:
+                return rendered
+            ids = self.encode(rendered)
+            out = {"input_ids": ids, "attention_mask": [1] * len(ids)}
+            if return_assistant_tokens_mask:
+                out["assistant_masks"] = [0] * len(ids)
+            return out if return_dict else ids
+
+    tok_char = _NoSpecialTokenTokenizer()
+    ex_c = tokenize_sample_with_labels(sample, tok_char, max_seq_length=4096)
+    assert ex_c.supervised_token_count > 0
+    sup_c = tok_char.decode([t for t, l in zip(ex_c.input_ids, ex_c.labels) if l != -100])
+    assert "STEP_REASONING" in sup_c and "FINAL_ANS" in sup_c
+    assert "SYS_SECRET" not in sup_c and "USER_SECRET" not in sup_c
+
+
+def test_real_cached_qwen38_tokenizer_masking_and_validation() -> None:
+    from transformers import AutoTokenizer
+
+    try:
+        tok = AutoTokenizer.from_pretrained(
+            "Qwen/Qwen3.8-27B",
+            revision="f8da4afee6ecfe80f98795d2685d1569a5a74a57",
+            local_files_only=True,
+        )
+    except (OSError, ValueError) as exc:
+        pytest.skip(f"Cached Qwen/Qwen3.8-27B tokenizer not present locally: {exc}")
+
+    assert "{% generation %}" not in (tok.chat_template or "")
+    assert tok.pad_token_id == 248044
+    assert tok.eos_token_id == 248046
+
+    plain_nothink = _make_sample(
+        sample_id="real-qwen38-nothink",
+        enable_thinking=False,
+        messages=[
+            ChatMessage(role="system", content="SYSTEM_PLAIN_ONLY"),
+            ChatMessage(role="user", content="USER_PLAIN_ONLY"),
+            ChatMessage(role="assistant", content="ANSWER_PLAIN_42"),
+        ],
+    )
+    reasoning_think = _make_sample(
+        sample_id="real-qwen38-think",
+        enable_thinking=True,
+        messages=[
+            ChatMessage(role="system", content="SYSTEM_THINK_ONLY"),
+            ChatMessage(role="user", content="USER_THINK_ONLY"),
+            ChatMessage(
+                role="assistant",
+                content="ANSWER_THINK_99",
+                thinking="REASONING_STEP_INSIDE_THINK",
+            ),
+        ],
+    )
+    multiturn_tool = _make_sample(
+        sample_id="real-qwen38-multiturn-tool",
+        enable_thinking=True,
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a workspace file.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"],
+                    },
+                },
+            }
+        ],
+        messages=[
+            ChatMessage(role="system", content="SYSTEM_TOOL_AUDITOR"),
+            ChatMessage(role="user", content="USER_INSPECT_AUTH"),
+            ChatMessage(
+                role="assistant",
+                content="",
+                thinking="TOOL_CALL_REASONING",
+                tool_calls=[
+                    ToolCall(
+                        id="call_read_1",
+                        name="read_file",
+                        arguments={"path": "src/auth_module.py"},
+                    )
+                ],
+            ),
+            ChatMessage(
+                role="tool",
+                tool_call_id="call_read_1",
+                name="read_file",
+                content="TOOL_OUTPUT_TOKEN_CHECK",
+            ),
+            ChatMessage(
+                role="assistant",
+                content="FINAL_AUDIT_ANSWER",
+                thinking="FINAL_AUDIT_REASONING",
+            ),
+        ],
+    )
+
+    for sample in (plain_nothink, reasoning_think, multiturn_tool):
+        val_res = validate_sample_template(sample, tok, max_seq_length=4096)
+        assert val_res.valid is True, f"{sample.sample_id} errors={val_res.errors}"
+        assert val_res.errors == []
+
+        ex = tokenize_sample_with_labels(sample, tok, max_seq_length=4096)
+        assert ex.truncated is False
+        assert ex.supervised_token_count > 0
+
+        official_text = tok.apply_chat_template(
+            canonical_to_qwen38_messages(sample),
+            tools=sample.tools or None,
+            tokenize=False,
+            add_generation_prompt=False,
+            enable_thinking=sample.enable_thinking,
+        )
+        assert tok.decode(ex.input_ids, skip_special_tokens=False) == official_text
+
+        masked_text = tok.decode(
+            [tid for tid, lbl in zip(ex.input_ids, ex.labels) if lbl == -100],
+            skip_special_tokens=False,
+        )
+        supervised_text = tok.decode(
+            [tid for tid, lbl in zip(ex.input_ids, ex.labels) if lbl != -100],
+            skip_special_tokens=False,
+        )
+
+        assert "<|im_start|>assistant\n" not in supervised_text
+        assert tok.eos_token_id in ex.labels
+        for msg in sample.messages:
+            if msg.role in ("system", "user", "tool") and msg.content:
+                assert msg.content in masked_text
+                assert msg.content not in supervised_text
+            if msg.role == "tool":
+                assert "<tool_response>" in masked_text
+                assert "<tool_response>" not in supervised_text
+            if msg.role == "assistant":
+                if msg.content:
+                    assert msg.content in supervised_text
+                if sample.enable_thinking and msg.thinking:
+                    assert "<think>" in supervised_text
+                    assert msg.thinking in supervised_text
+                    assert "</think>" in supervised_text
+                if msg.tool_calls:
+                    assert "<tool_call>" in supervised_text
+                    assert "</tool_call>" in supervised_text

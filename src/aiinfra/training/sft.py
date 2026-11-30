@@ -321,6 +321,11 @@ def _validate_pretokenized_examples(examples: Sequence[Any]) -> list[TokenizedEx
             raise TypeError(
                 f"SFT consumes ONLY pre-tokenized TokenizedExample instances; got {type(item).__name__} at index {idx}"
             )
+        if item.truncated:
+            raise ValueError(
+                f"TokenizedExample {item.sample_id!r} at index {idx} is truncated; "
+                "overlength samples must be dropped, never truncated"
+            )
         if item.supervised_token_count <= 0 or all(lbl == -100 for lbl in item.labels):
             raise ValueError(
                 f"TokenizedExample {item.sample_id!r} at index {idx} has zero supervised tokens"

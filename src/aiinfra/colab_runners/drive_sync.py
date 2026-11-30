@@ -169,10 +169,19 @@ def sync_checkpoint_to_drive(
     run_dir = Path(drive_run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     target_snapshot = run_dir / f"checkpoint-{step}"
+    quarantine_needed = False
     if target_snapshot.exists():
-        raise CheckpointVerificationError(
-            f"Refusing to overwrite immutable Drive snapshot: {target_snapshot}"
+        existing_meta = _verify_drive_snapshot(
+            target_snapshot,
+            expected_base_revision=base_revision,
+            expected_config_sha256=config_sha256,
+            expected_dataset_sha256=dataset_sha256,
         )
+        if existing_meta is not None or _is_internally_valid_drive_snapshot(target_snapshot):
+            raise CheckpointVerificationError(
+                f"Refusing to overwrite immutable Drive snapshot: {target_snapshot}"
+            )
+        quarantine_needed = True
 
     staging_dir = run_dir / f".staging-{step}"
     shutil.rmtree(staging_dir, ignore_errors=True)
@@ -215,6 +224,15 @@ def sync_checkpoint_to_drive(
             handle.flush()
             os.fsync(handle.fileno())
 
+        if quarantine_needed and target_snapshot.exists():
+            utc_ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S_%fZ")
+            quarantine_dir = run_dir / f"corrupt-checkpoint-{step}-{utc_ts}"
+            suffix_idx = 0
+            while quarantine_dir.exists():
+                suffix_idx += 1
+                quarantine_dir = run_dir / f"corrupt-checkpoint-{step}-{utc_ts}-{suffix_idx}"
+            target_snapshot.rename(quarantine_dir)
+
         staging_dir.rename(target_snapshot)
     except Exception as exc:
         shutil.rmtree(staging_dir, ignore_errors=True)
@@ -235,6 +253,35 @@ def sync_checkpoint_to_drive(
     )
     _atomic_write_json(run_dir / LATEST_VERIFIED_FILENAME, pointer_payload)
     return target_snapshot
+
+
+def _is_internally_valid_drive_snapshot(snapshot_dir: Path) -> bool:
+    """Return True if `snapshot_dir` is an internally intact, SHA256-verified snapshot."""
+    if not snapshot_dir.is_dir():
+        return False
+    meta_path = snapshot_dir / CHECKPOINT_META_FILENAME
+    if not meta_path.is_file():
+        return False
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(meta, dict):
+        return False
+    base_rev = meta.get("base_revision")
+    cfg_sha = meta.get("config_sha256")
+    ds_sha = meta.get("dataset_sha256")
+    if not all(isinstance(v, str) and v.strip() for v in (base_rev, cfg_sha, ds_sha)):
+        return False
+    return (
+        _verify_drive_snapshot(
+            snapshot_dir,
+            expected_base_revision=base_rev,
+            expected_config_sha256=cfg_sha,
+            expected_dataset_sha256=ds_sha,
+        )
+        is not None
+    )
 
 
 def _verify_drive_snapshot(
@@ -305,7 +352,7 @@ def resolve_and_verify_checkpoint(
     pointer_path = run_dir / LATEST_VERIFIED_FILENAME
     candidates: list[tuple[int, Path]] = []
     for entry in run_dir.iterdir():
-        if not entry.is_dir():
+        if not entry.is_dir() or entry.name.startswith("corrupt-checkpoint-"):
             continue
         match = _SNAPSHOT_DIR_PATTERN.fullmatch(entry.name)
         if match is not None:

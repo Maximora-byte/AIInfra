@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+from collections.abc import Mapping
 from typing import Any
 
 from pydantic import BaseModel
@@ -11,12 +13,15 @@ from aiinfra.data_pipeline.schema import CanonicalSample, ToolCall
 from aiinfra.templates.qwen38 import (
     ParsedToolCall,
     TokenizedExample,
+    canonical_to_qwen38_messages,
     extract_text_tokenizer,
     format_qwen38_tool_call,
     parse_qwen38_tool_calls,
     render_qwen38_text,
     tokenize_sample_with_labels,
 )
+
+_EMPTY_THINK_STUB_RE = re.compile(r"<think>\s*</think>")
 
 
 class TemplateValidationResult(BaseModel):
@@ -208,7 +213,8 @@ def _check_loss_masks(
 
     for idx, msg in enumerate(sample.messages):
         if msg.role in ("system", "user", "tool") and msg.content:
-            if msg.content not in all_masked_text:
+            expected_fragment = msg.content.strip()
+            if expected_fragment and expected_fragment not in all_masked_text:
                 errors.append(
                     f"Loss mask error: {msg.role} message at index {idx} missing from -100 masked tokens"
                 )
@@ -236,9 +242,21 @@ def _check_loss_masks(
                     f"Assistant turn {turn_idx} missing <think>...</think> in supervised labels"
                 )
         if not sample.enable_thinking and ("<think>" in sup_text or "</think>" in sup_text):
-            errors.append(
-                f"Assistant turn {turn_idx} injected unexpected <think> tags when enable_thinking=False"
+            stripped_sup = _EMPTY_THINK_STUB_RE.sub("", sup_text)
+            stripped_expected = _EMPTY_THINK_STUB_RE.sub("", expected_span)
+            expected_allows_empty_stub = (
+                "<think>" in expected_span
+                and "<think>" not in stripped_expected
+                and "</think>" not in stripped_expected
             )
+            if (
+                not expected_allows_empty_stub
+                or "<think>" in stripped_sup
+                or "</think>" in stripped_sup
+            ):
+                errors.append(
+                    f"Assistant turn {turn_idx} injected unexpected <think> tags when enable_thinking=False"
+                )
         if msg.tool_calls and ("<tool_call>" not in sup_text or "</tool_call>" not in sup_text):
             errors.append(
                 f"Assistant turn {turn_idx} missing <tool_call>...</tool_call> in supervised labels"
@@ -320,6 +338,38 @@ def _check_xml_roundtrip(
     return errors, len(parsed_calls)
 
 
+def _has_explicit_hf_chat_template(tokenizer: Any) -> bool:
+    chat_template = getattr(tokenizer, "chat_template", None)
+    return isinstance(chat_template, (str, Mapping)) and bool(chat_template)
+
+
+def _extract_chatml_assistant_char_spans(rendered_text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    start_marker = "<|im_start|>"
+    end_marker = "<|im_end|>"
+    while pos < len(rendered_text):
+        start_idx = rendered_text.find(start_marker, pos)
+        if start_idx == -1:
+            break
+        role_start = start_idx + len(start_marker)
+        nl_idx = rendered_text.find("\n", role_start)
+        if nl_idx == -1:
+            break
+        role = rendered_text[role_start:nl_idx]
+        body_start = nl_idx + 1
+        end_idx = rendered_text.find(end_marker, body_start)
+        if end_idx == -1:
+            break
+        span_end = end_idx + len(end_marker)
+        if span_end < len(rendered_text) and rendered_text[span_end] == "\n":
+            span_end += 1
+        if role == "assistant":
+            spans.append((body_start, span_end))
+        pos = span_end
+    return spans
+
+
 def validate_sample_template(
     sample: CanonicalSample, processor_or_tokenizer: Any, max_seq_length: int
 ) -> TemplateValidationResult:
@@ -332,8 +382,40 @@ def validate_sample_template(
     errors.extend(_check_tool_message_pairing(sample))
 
     try:
-        rendered_text, assistant_spans = render_qwen38_text(sample)
+        tokenizer = extract_text_tokenizer(processor_or_tokenizer)
     except (ValueError, TypeError) as exc:
+        errors.append(f"Failed unwrapping tokenizer for sample {sample.sample_id!r}: {exc}")
+        return TemplateValidationResult(
+            sample_id=sample.sample_id,
+            valid=False,
+            errors=errors,
+            supervised_token_count=0,
+            total_token_count=0,
+            parsed_tool_calls_count=0,
+        )
+
+    use_tokenizer_template = (
+        _has_explicit_hf_chat_template(tokenizer)
+        and callable(getattr(tokenizer, "apply_chat_template", None))
+    )
+    try:
+        if use_tokenizer_template:
+            qwen_messages = canonical_to_qwen38_messages(sample)
+            rendered_text = tokenizer.apply_chat_template(
+                qwen_messages,
+                tools=sample.tools or None,
+                tokenize=False,
+                add_generation_prompt=False,
+                enable_thinking=sample.enable_thinking,
+            )
+            if not isinstance(rendered_text, str):
+                raise TypeError(
+                    f"apply_chat_template(tokenize=False) must return str, got {type(rendered_text).__name__}"
+                )
+            assistant_spans = _extract_chatml_assistant_char_spans(rendered_text)
+        else:
+            rendered_text, assistant_spans = render_qwen38_text(sample)
+    except Exception as exc:
         errors.append(f"Failed rendering sample {sample.sample_id!r} to Qwen3.8 text: {exc}")
         return TemplateValidationResult(
             sample_id=sample.sample_id,
@@ -350,7 +432,6 @@ def validate_sample_template(
     errors.extend(roundtrip_errors)
 
     try:
-        tokenizer = extract_text_tokenizer(processor_or_tokenizer)
         tokenized = tokenize_sample_with_labels(sample, tokenizer, max_seq_length)
     except (ValueError, TypeError) as exc:
         errors.append(f"Failed tokenizing sample {sample.sample_id!r}: {exc}")

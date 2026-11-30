@@ -602,7 +602,24 @@ def test_cli_generate_notebook_check_and_colab_launch_dry_run(tmp_path: Path) ->
     assert cmds[1] == ["colab", "drivemount", "-s", "qwen38-dryrun", "/content/drive"]
     assert cmds[2] == ["colab", "install", "-s", "qwen38-dryrun", *expected_pins]
     assert cmds[3][:4] == ["colab", "exec", "-s", "qwen38-dryrun"]
+    assert "AIINFRA_REPO_URL=https://github.com/Maximora-byte/AIInfra.git" in cmds[3]
+    assert any(part.startswith("AIINFRA_GIT_COMMIT=") for part in cmds[3])
+    assert "AIINFRA_WORK_DIR=/content/work" in cmds[3]
     assert "AIINFRA_CMD" in launch_payload["exec_stdin"]
+    assert "AIINFRA_GIT_COMMIT" in launch_payload["exec_stdin"]
+    assert "--no-deps" in launch_payload["exec_stdin"]
+    assert "os.chdir" in launch_payload["exec_stdin"]
+
+    bad_ref_res = runner.invoke(
+        app,
+        [
+            "colab-launch",
+            "--git-commit",
+            "main",
+            "--dry-run",
+        ],
+    )
+    assert bad_ref_res.exit_code != 0
 
     # Verify colab_train_pins.yaml includes all CLI runtime dependencies.
     pins = load_yaml_model(
@@ -778,7 +795,7 @@ def test_cli_train_fresh_run_probes_existing_drive_root_anchor(
 ) -> None:
     drive_root = tmp_path / "mounted_drive"
     drive_root.mkdir()
-    assert not (drive_root / "checkpoints" / "sft_smoke").exists()
+    assert not (drive_root / "checkpoints" / "qwen38_27b_official" / "sft_smoke").exists()
 
     storage_yaml = tmp_path / "storage_fresh.yaml"
     storage_yaml.write_text(
@@ -850,7 +867,7 @@ def test_cli_export_stages_f16_in_work_dir_cleans_intermediates_and_honors_drive
     )
 
     custom_drive = tmp_path / "custom_drive"
-    drive_ckpt_run = custom_drive / "checkpoints" / "sft_smoke"
+    drive_ckpt_run = custom_drive / "checkpoints" / "qwen38_27b_official" / "sft_smoke"
     local_ckpt = _create_valid_adapter_checkpoint(tmp_path / "local_ckpt" / "checkpoint-10", step=10)
     sync_res = runner.invoke(
         app,
@@ -945,7 +962,7 @@ def test_cli_export_stages_f16_in_work_dir_cleans_intermediates_and_honors_drive
     assert payload_cleanup["status"] == "exported_pending_real_load_smoke"
     assert payload_cleanup["export_report"]["verified"] is False
 
-    export_drive_dir = custom_drive / "exports" / "sft_smoke"
+    export_drive_dir = custom_drive / "exports" / "qwen38_27b_official" / "sft_smoke"
     assert (export_drive_dir / "export_report.json").is_file()
     drive_names = {p.name for p in export_drive_dir.iterdir()}
     assert "merged_bf16-Q4_K_M.gguf" in drive_names
@@ -1321,7 +1338,7 @@ def test_cli_dataset_manifest_and_sha256_parity_across_sync_train_and_export(
     manifest_sha = hashlib.sha256(manifest_file.read_bytes()).hexdigest()
 
     drive_root = tmp_path / "drive_root"
-    drive_run = drive_root / "checkpoints" / "sft_smoke"
+    drive_run = drive_root / "checkpoints" / "qwen38_27b_official" / "sft_smoke"
     work_1 = tmp_path / "work_step1"
 
     # 1. Step 1 synced with --dataset-manifest binds dataset_manifest_sha256 in RunManifest & Drive meta.
@@ -1496,7 +1513,7 @@ def test_cli_dataset_manifest_and_sha256_parity_across_sync_train_and_export(
             "--work-dir",
             str(work_sha),
             "--drive-run-dir",
-            str(drive_root_sha / "checkpoints" / "sft_smoke"),
+            str(drive_root_sha / "checkpoints" / "qwen38_27b_official" / "sft_smoke"),
             "--sync-to-drive",
             "--cpu-micro-smoke",
             "--micro-steps",
@@ -1911,6 +1928,331 @@ def test_cli_train_fails_fast_when_explicit_data_dir_missing_train_jsonl(
             )
             assert res.exit_code != 0
             assert "train.jsonl" in res.output
+
+
+def test_cli_model_identity_isolates_official_vs_huihui_paths(tmp_path: Path) -> None:
+    drive_root = tmp_path / "drive"
+    work_root = tmp_path / "work"
+    storage_yaml = tmp_path / "storage.yaml"
+    storage_yaml.write_text(
+        (
+            f'drive_root: "{drive_root.as_posix()}"\n'
+            f'temp_work_root: "{work_root.as_posix()}"\n'
+            "min_drive_free_gb: 100.0\n"
+            "hf_publish:\n"
+            "  enabled: false\n"
+            "  repo_id: null\n"
+            "  private: true\n"
+        ),
+        encoding="utf-8",
+    )
+
+    cfg_official = load_run_config(
+        model_path=CONFIGS_DIR / "models" / "qwen38_27b_official.yaml",
+        hardware_path=CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml",
+        storage_path=storage_yaml,
+        data_path=CONFIGS_DIR / "data" / "sft_short_compare.yaml",
+        stage_path=CONFIGS_DIR / "stages" / "sft_short_compare.yaml",
+        export_path=CONFIGS_DIR / "export" / "export_v1.yaml",
+    )
+    cfg_huihui = load_run_config(
+        model_path=CONFIGS_DIR / "models" / "qwen38_27b_huihui.yaml",
+        hardware_path=CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml",
+        storage_path=storage_yaml,
+        data_path=CONFIGS_DIR / "data" / "sft_short_compare.yaml",
+        stage_path=CONFIGS_DIR / "stages" / "sft_short_compare.yaml",
+        export_path=CONFIGS_DIR / "export" / "export_v1.yaml",
+    )
+
+    assert cli_mod._default_work_dir(cfg_official) == work_root / "runs" / "qwen38_27b_official" / "sft_short_compare"
+    assert cli_mod._default_work_dir(cfg_huihui) == work_root / "runs" / "qwen38_27b_huihui" / "sft_short_compare"
+    assert cli_mod._default_work_dir(cfg_official) != cli_mod._default_work_dir(cfg_huihui)
+
+    assert cli_mod._default_drive_run_dir(cfg_official) == drive_root / "checkpoints" / "qwen38_27b_official" / "sft_short_compare"
+    assert cli_mod._default_drive_run_dir(cfg_huihui) == drive_root / "checkpoints" / "qwen38_27b_huihui" / "sft_short_compare"
+    assert cli_mod._default_drive_run_dir(cfg_official) != cli_mod._default_drive_run_dir(cfg_huihui)
+
+    export_official = drive_root / "exports" / cfg_official.model.name / cfg_official.stage.run_name
+    export_huihui = drive_root / "exports" / cfg_huihui.model.name / cfg_huihui.stage.run_name
+    assert export_official == drive_root / "exports" / "qwen38_27b_official" / "sft_short_compare"
+    assert export_huihui == drive_root / "exports" / "qwen38_27b_huihui" / "sft_short_compare"
+    assert export_official != export_huihui
+
+    # Syncing both models with the same stage and default --drive-run-dir isolates Drive checkpoints cleanly.
+    ckpt_off = _create_valid_adapter_checkpoint(
+        tmp_path / "ckpt_off" / "checkpoint-10",
+        base_revision=cfg_official.model.revision,
+        step=10,
+        payload=b"official-weights",
+    )
+    ckpt_hh = _create_valid_adapter_checkpoint(
+        tmp_path / "ckpt_hh" / "checkpoint-10",
+        base_revision=cfg_huihui.model.revision,
+        step=10,
+        payload=b"huihui-weights",
+    )
+    for model_cfg_path, ckpt_path in (
+        (CONFIGS_DIR / "models" / "qwen38_27b_official.yaml", ckpt_off),
+        (CONFIGS_DIR / "models" / "qwen38_27b_huihui.yaml", ckpt_hh),
+    ):
+        res = runner.invoke(
+            app,
+            [
+                "sync",
+                "--model",
+                str(model_cfg_path),
+                "--storage",
+                str(storage_yaml),
+                "--data",
+                str(CONFIGS_DIR / "data" / "sft_short_compare.yaml"),
+                "--stage",
+                str(CONFIGS_DIR / "stages" / "sft_short_compare.yaml"),
+                "--local-ckpt-dir",
+                str(ckpt_path),
+                "--step",
+                "10",
+            ],
+        )
+        assert res.exit_code == 0, res.output
+
+    assert (drive_root / "checkpoints" / "qwen38_27b_official" / "sft_short_compare" / "checkpoint-10").is_dir()
+    assert (drive_root / "checkpoints" / "qwen38_27b_huihui" / "sft_short_compare" / "checkpoint-10").is_dir()
+
+
+def test_cli_train_data_dir_drops_truncated_and_fails_if_all_overlength(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    short_stage = tmp_path / "stage_short.yaml"
+    short_stage.write_text(
+        (CONFIGS_DIR / "stages" / "sft_smoke.yaml")
+        .read_text(encoding="utf-8")
+        .replace("max_seq_length: 4096", "max_seq_length: 128"),
+        encoding="utf-8",
+    )
+
+    normal_s1 = CanonicalSample(
+        sample_id="keep-1",
+        group_id="grp-keep-1",
+        source_repo="local/test",
+        source_revision="f8da4afee6ecfe80f98795d2685d1569a5a74a57",
+        domain="coding",
+        enable_thinking=False,
+        messages=[
+            ChatMessage(role="user", content="Hi"),
+            ChatMessage(role="assistant", content="Ok"),
+        ],
+    )
+    overlength_s = CanonicalSample(
+        sample_id="drop-overlength",
+        group_id="grp-drop-1",
+        source_repo="local/test",
+        source_revision="f8da4afee6ecfe80f98795d2685d1569a5a74a57",
+        domain="coding",
+        enable_thinking=False,
+        messages=[
+            ChatMessage(role="user", content="Repeat word"),
+            ChatMessage(role="assistant", content="word " * 100),
+        ],
+    )
+
+    mixed_dir = tmp_path / "mixed_data_dir"
+    mixed_dir.mkdir()
+    (mixed_dir / "train.jsonl").write_text(
+        "\n".join(s.model_dump_json() for s in (normal_s1, overlength_s)) + "\n",
+        encoding="utf-8",
+    )
+
+    captured_examples: list[Any] = []
+    real_run_cpu_micro_sft = cli_mod.run_cpu_micro_sft
+
+    def _spy_micro_sft(*args: Any, **kwargs: Any) -> Any:
+        captured_examples.extend(kwargs["examples"])
+        return real_run_cpu_micro_sft(*args, **kwargs)
+
+    monkeypatch.setattr(cli_mod, "run_cpu_micro_sft", _spy_micro_sft)
+
+    res_mixed = runner.invoke(
+        app,
+        [
+            "train",
+            "--stage",
+            str(short_stage),
+            "--data-dir",
+            str(mixed_dir),
+            "--work-dir",
+            str(tmp_path / "work_mixed"),
+            "--cpu-micro-smoke",
+            "--micro-steps",
+            "1",
+        ],
+    )
+    assert res_mixed.exit_code == 0, res_mixed.output
+    assert [ex.sample_id for ex in captured_examples] == ["keep-1"]
+    assert all(not ex.truncated for ex in captured_examples)
+
+    # When 0 non-truncated examples remain, train --data-dir fails non-zero before run_sft / micro SFT.
+    only_long_dir = tmp_path / "only_long_dir"
+    only_long_dir.mkdir()
+    (only_long_dir / "train.jsonl").write_text(
+        overlength_s.model_dump_json() + "\n", encoding="utf-8"
+    )
+    res_empty = runner.invoke(
+        app,
+        [
+            "train",
+            "--stage",
+            str(short_stage),
+            "--data-dir",
+            str(only_long_dir),
+            "--work-dir",
+            str(tmp_path / "work_only_long"),
+            "--cpu-micro-smoke",
+            "--micro-steps",
+            "1",
+        ],
+    )
+    assert res_empty.exit_code != 0
+    assert "Zero non-truncated training examples" in res_empty.output
+
+
+def test_cli_prepare_data_real_tokenizer_vs_offline_tokenizer_and_verification_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote_data_yaml = tmp_path / "verified_remote_data.yaml"
+    remote_data_yaml.write_text(
+        (
+            'name: "verified_remote"\n'
+            "min_thinking_ratio: 0.70\n"
+            "sources:\n"
+            '  - name: "swe_smith_trajectories"\n'
+            '    repo_id: "SWE-bench/SWE-smith-trajectories"\n'
+            '    revision: "08e109b4a59eaeebf80e4675cd125d42e7ac99a4"\n'
+            "    revision_verified: true\n"
+            '    domain: "coding"\n'
+            '    group_key: "instance_id"\n'
+        ),
+        encoding="utf-8",
+    )
+    bad_model_yaml = tmp_path / "unverified_model.yaml"
+    bad_model_yaml.write_text(
+        (
+            'name: "unverified_model"\n'
+            'repo_id: "Qwen/Qwen3.8-27B"\n'
+            'revision: "f8da4afee6ecfe80f98795d2685d1569a5a74a57"\n'
+            "revision_verified: false\n"
+            'template_source: "Qwen/Qwen3.8-27B@f8da4afee6ecfe80f98795d2685d1569a5a74a57:chat_template.jinja"\n'
+            'template_sha256: "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041"\n'
+            "template_sha256_verified: true\n"
+            'backend: "unsloth"\n'
+        ),
+        encoding="utf-8",
+    )
+
+    from transformers import AutoTokenizer as RealAutoTokenizer
+
+    orig_from_pretrained = RealAutoTokenizer.from_pretrained
+    tokenizer_calls: list[tuple[str, str | None]] = []
+    dataset_calls: list[dict[str, Any]] = []
+
+    def _spy_from_pretrained(repo_id: str, *, revision: str | None = None, **kwargs: Any):
+        tokenizer_calls.append((repo_id, revision))
+        try:
+            return orig_from_pretrained(
+                repo_id, revision=revision, local_files_only=True
+            )
+        except (OSError, ValueError):
+            return OfflineQwen38Tokenizer()
+
+    def _fake_load_dataset(*args: Any, **kwargs: Any):
+        dataset_calls.append({"args": args, "kwargs": kwargs})
+        return [
+            {
+                "instance_id": f"inst-{i}",
+                "messages": [
+                    {"role": "user", "content": f"Fix issue {i}."},
+                    {
+                        "role": "assistant",
+                        "thinking": f"Inspect issue {i}." if i < 8 else None,
+                        "content": f"Fixed issue {i}.",
+                    },
+                ],
+            }
+            for i in range(10)
+        ]
+
+    fake_datasets_mod = ModuleType("datasets")
+    fake_datasets_mod.load_dataset = _fake_load_dataset  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "datasets", fake_datasets_mod)
+    monkeypatch.setattr(RealAutoTokenizer, "from_pretrained", staticmethod(_spy_from_pretrained))
+
+    # 1. Unverified --model on formal remote prepare-data MUST block BEFORE loading AutoTokenizer or dataset.
+    blocked_res = runner.invoke(
+        app,
+        [
+            "prepare-data",
+            "--model",
+            str(bad_model_yaml),
+            "--data",
+            str(remote_data_yaml),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--output-dir",
+            str(tmp_path / "prep_blocked"),
+        ],
+    )
+    assert blocked_res.exit_code != 0
+    assert tokenizer_calls == []
+    assert dataset_calls == []
+
+    # 2. Verified formal remote prepare-data loads AutoTokenizer(repo_id, revision) and tags real_hf_tokenizer.
+    out_real = tmp_path / "prep_real"
+    real_res = runner.invoke(
+        app,
+        [
+            "prepare-data",
+            "--model",
+            str(CONFIGS_DIR / "models" / "qwen38_27b_official.yaml"),
+            "--data",
+            str(remote_data_yaml),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--output-dir",
+            str(out_real),
+        ],
+    )
+    assert real_res.exit_code == 0, real_res.output
+    real_payload = json.loads(real_res.output)
+    assert real_payload["execution_mode"] == "live"
+    assert real_payload["tokenizer_mode"] == "real_hf_tokenizer"
+    assert real_payload["model_name"] == "qwen38_27b_official"
+    assert tokenizer_calls == [
+        ("Qwen/Qwen3.8-27B", "f8da4afee6ecfe80f98795d2685d1569a5a74a57")
+    ]
+    assert len(dataset_calls) == 1
+
+    # 3. --offline-tokenizer uses OfflineQwen38Tokenizer without calling AutoTokenizer.from_pretrained.
+    tokenizer_calls.clear()
+    out_off = tmp_path / "prep_offline_flag"
+    off_res = runner.invoke(
+        app,
+        [
+            "prepare-data",
+            "--model",
+            str(CONFIGS_DIR / "models" / "qwen38_27b_official.yaml"),
+            "--data",
+            str(remote_data_yaml),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--output-dir",
+            str(out_off),
+            "--offline-tokenizer",
+        ],
+    )
+    assert off_res.exit_code == 0, off_res.output
+    off_payload = json.loads(off_res.output)
+    assert off_payload["execution_mode"] == "live"
+    assert off_payload["tokenizer_mode"] == "offline_test_tokenizer"
+    assert tokenizer_calls == []
 
 
 

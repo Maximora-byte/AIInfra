@@ -817,3 +817,52 @@ def test_peft_prefixed_verification_and_bfloat16_atomic_checkpoint(tmp_path: Pat
         )
     assert not fail_dir.exists()
     assert [p for p in tmp_path.iterdir() if p.name.startswith(".failed_ckpt")] == []
+
+
+def test_sft_rejects_truncated_tokenized_examples(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _build_test_run_config()
+    examples, pad_token_id = _build_tokenized_micro_examples(count=2)
+    truncated_ex = examples[0].model_copy(update={"truncated": True})
+
+    micro_model = _TinyHybridInnerModel(include_lora=True)
+    with pytest.raises(ValueError, match="truncated.*dropped|dropped.*truncated"):
+        run_cpu_micro_sft(
+            model=micro_model,
+            examples=[truncated_ex, examples[1]],
+            pad_token_id=pad_token_id,
+            config=cfg,
+            work_dir=tmp_path / "micro_trunc",
+            total_steps=1,
+            save_every_steps=1,
+        )
+
+    class _MockBackend:
+        name = "unsloth"
+
+        def load_model_and_tokenizer(self, config: RunConfig):
+            raise AssertionError("Must reject truncated examples before loading model")
+
+        def apply_lora(self, model, config: RunConfig):
+            raise AssertionError("Must reject truncated examples before applying LoRA")
+
+    with pytest.raises(ValueError, match="truncated.*dropped|dropped.*truncated"):
+        run_sft(
+            config=cfg,
+            train_examples=[truncated_ex],
+            eval_examples=[],
+            work_dir=tmp_path / "sft_trunc_train",
+            pad_token_id=pad_token_id,
+            backend=_MockBackend(),
+        )
+
+    with pytest.raises(ValueError, match="truncated.*dropped|dropped.*truncated"):
+        run_sft(
+            config=cfg,
+            train_examples=[examples[1]],
+            eval_examples=[truncated_ex],
+            work_dir=tmp_path / "sft_trunc_eval",
+            pad_token_id=pad_token_id,
+            backend=_MockBackend(),
+        )
