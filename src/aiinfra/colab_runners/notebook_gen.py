@@ -178,9 +178,21 @@ subprocess.run(
         _code_cell(
             "aiinfra-cli-dispatch",
             """# @title 5. Restore Verified Drive Checkpoint & Dispatch `python -m aiinfra.cli`
+import os
 import subprocess
 import sys
 from pathlib import Path
+
+if not os.environ.get("HF_TOKEN"):
+    try:
+        from google.colab import userdata
+
+        _hf_tok = (userdata.get("HF_TOKEN") or "").strip()
+        if _hf_tok:
+            os.environ["HF_TOKEN"] = _hf_tok
+            print("Loaded HF_TOKEN from Colab Secrets into subprocess environment.")
+    except Exception:
+        pass
 
 if ACTION not in {"preflight", "train", "eval", "export"}:
     raise ValueError(f"Unsupported ACTION: {ACTION}")
