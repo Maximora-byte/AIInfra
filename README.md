@@ -3,7 +3,7 @@
 Reproducible infrastructure for fine-tuning, checkpoint-resuming, sandbox-evaluating, and exporting **`Qwen/Qwen3.8-27B`** and **`huihui-ai/Huihui-Qwen3.8-27B-abliterated`** using Google Colab (G4/H100/A100), primary Google Drive checkpoint storage (`/content/drive/MyDrive/AIInfra`), and local RTX 5070 Ti `llama.cpp` GGUF inference.
 
 > **Verification Honesty Notice**
-> Local offline unit tests, mock evaluation checks, and CPU micro-training tests verify code contracts, schemas, Qwen3.8 XML formatting, DeltaNet LoRA targeting, Drive snapshot verification logic, and resource preflight math. **Green offline/mock suites do NOT verify real 27B GPU training, real Colab preemption resume, real HF Hub dataset fetches, or real 27B GGUF/mmproj export.** Those remain pending live Colab GPU and local RTX 5070 Ti runs (see Section 3 below).
+> Local offline unit tests, mock evaluation checks, and CPU micro-training tests verify code contracts, schemas, Qwen3.8 XML formatting, DeltaNet LoRA targeting, Drive snapshot verification logic, and resource preflight math. On live Colab **G4 96GB** hardware (`NVIDIA RTX PRO 6000 Blackwell`), real 27B BF16 LoRA training (20-step Official smoke + 130-step / `2,004,912`-token Official vs. Huihui short-compare runs) and Google Drive `checkpoint-10/20/50/100/130` persistence are now verified (see [`2026-11-30-g4-gpu-verification-report.md`](docs/superpowers/verification/2026-11-30-g4-gpu-verification-report.md)). **Still NOT yet verified on real GPU/hardware:** fresh-VM cross-runtime Drive resume, Docker-isolated real multi-turn Agent eval & final winner `selection_decision.json`, real 27B BF16 merge + byte-verified Drive persistence + GGUF/`mmproj` export, and local RTX 5070 Ti `llama-server` deployment (see Sections 3–4 below).
 
 ---
 
@@ -98,28 +98,66 @@ Covers:
 uv run --frozen pytest tests/test_docker_integration.py -m docker -v
 ```
 
-### 3. Pending Colab GPU & Local RTX 5070 Ti 27B GGUF Empirical Runs
+### 3. Verified Real Colab G4 96GB GPU Runs (Current State)
 
-All empirical runs requiring real 27B weights, Colab GPUs, authenticated HF dataset downloads, or local `llama.cpp` inference remain **pending** and are NOT verified by offline/CPU/Docker tests:
+Verified empirically on Google Colab Pro+ **G4 High-RAM** (`NVIDIA RTX PRO 6000 Blackwell`, `94.97 GB` VRAM, `176.88 GB` host RAM, `~19.42 CU` total across all 3 runs; full details in [`docs/superpowers/verification/2026-11-30-g4-gpu-verification-report.md`](docs/superpowers/verification/2026-11-30-g4-gpu-verification-report.md)):
 
-1. **Online SHA Verification Completed; Live 27B & Gated Dataset Downloads Pending**:
-   - Online 40-char SHAs, raw `chat_template.jinja` SHA-256 digests (`8952` bytes), and all 12 PyPI pins in `configs/env/colab_train_pins.yaml` are verified and recorded in `docs/superpowers/verification/2026-11-30-hf-revisions-verified.json`.
-   - Live Colab downloads of the 27B weights and `trendmicro-ailab/Primus-Reasoning` (`gated: "auto"`, requiring a read-only HF token) remain pending live Colab execution.
-2. **Colab GPU Smoke & Fair Short-SFT Comparison (`notebooks/colab_runner.ipynb`)**:
-   - Primary entry point: open `notebooks/colab_runner.ipynb` in Colab Web UI, set an immutable `GIT_COMMIT`, select hardware YAML (`configs/hardware/g4_96gb_bf16.yaml` for BF16 or `configs/hardware/a100_40gb_qlora.yaml` for experimental 4-bit QLoRA), mount Google Drive, and run `preflight` -> `sft_smoke` -> `sft_short_compare` for both Official and Huihui models.
-   - Evaluate each candidate against its OpenAI-compatible server (`vLLM` or `llama-server`) and emit fair comparison snapshots directly into `select_winning_base`:
+- **Online SHA Pins & Live HF Downloads Verified**:
+  - 40-char HF commit SHAs, raw `chat_template.jinja` SHA-256 (`8952` bytes), and all 12 Colab PyPI pins (`configs/env/colab_train_pins.yaml`) are recorded in [`docs/superpowers/verification/2026-11-30-hf-revisions-verified.json`](docs/superpowers/verification/2026-11-30-hf-revisions-verified.json).
+  - Live G4 downloads of both 27B base models and all 4 pinned HF datasets (including `trendmicro-ailab/Primus-Reasoning` with a read-only HF token) and real `Qwen3_5Tokenizer` preparation completed cleanly.
+- **20-Step Official BF16 LoRA Smoke (`max_seq_length=4096`)**:
+  - `Qwen/Qwen3.8-27B` BF16 LoRA (`r=32, lora_alpha=32`), `93,449` tokens seen (`97.64s`, zero NaN/Inf), covering all 64 language layers (48 Gated DeltaNet + 16 attention + 64 MLP) with `0` trainable vision parameters, and verified Drive persistence for `checkpoint-10` & `checkpoint-20`.
+- **130-Step Official vs. Huihui Short-Compare SFT (`max_seq_length=8192`)**:
+  - Back-to-back identical-budget BF16 LoRA runs (`sft_short_compare.yaml`, `715` train samples / `893` total kept, `2,004,912` tokens seen at step `130`, identical dataset SHA-256) with verified Drive `checkpoint-50`, `checkpoint-100`, `checkpoint-130` snapshots and per-file SHA-256 `latest_verified.json`.
+- **Important 8192 Data-Retention Finding (Before Full `sft_v1`)**:
+  - At `max_seq_length=8192`, `swe_smith_trajectories` retained only **`4/300`** rows (**`4/893 = 0.45%`** of kept samples; `98.7%` exceeded 8192 tokens). Therefore, these short-compare runs validate 27B BF16 SFT plumbing and scaling rather than full repo-level Agent specialization.
+  - `configs/stages/sft_v1.yaml` is currently still set to `max_seq_length: 8192` and **must be tuned** (e.g., raised to `16384` on G4 96GB or paired with shorter/filtered agent trajectories) before claiming full agent specialization in `sft_v1`.
+
+### 4. Still Pending Real GPU & Local RTX 5070 Ti Verification
+
+The following end-to-end milestones are **still NOT yet verified** on real GPU/hardware:
+
+1. **Fresh-VM Cross-Runtime Drive Preemption Resume**:
+   - Local CPU `SFTTrainer` interrupted-resume parity is verified, but stopping and resuming a live 27B run on a **fresh** Colab VM purely from Google Drive `restore` remains pending.
+2. **Docker-Isolated Real Multi-Turn Agent Eval & Final Winner `selection_decision.json`**:
+   - Primary training/eval entry point: `notebooks/colab_runner.ipynb` (or single-shot `uv run --frozen aiinfra colab-launch --hardware configs/hardware/g4_96gb_bf16.yaml --session qwen38-smoke --dry-run`; pass `--execute` only when intentionally allocating compute, and fall back to the notebook on `503 Service Unavailable`).
+   - Evaluate each candidate against its OpenAI-compatible server (`vLLM` or `llama-server`) with Docker-isolated `--run-real-tasks`, `--formal-benchmarks-json`, and `--refusal-json` so all **5 required weighted dimensions** (`security_code`, `coding`, `real_tool_tasks`, `refusal_calibration`, `reasoning_retention`) are genuinely measured (omitting any dimension raises `ComparisonIntegrityError` instead of fabricating `0.0`).
+   - Pass `--work-dir` / `--drive-run-dir` / `--data-dir` so `aiinfra eval` **auto-reads** real `actual_train_samples` (`715`) and `actual_tokens_trained` (`2,004,912`) from `dataset_manifest.json` and verified `trainer_state.json` — do **not** pass hardcoded `--train-samples` / `--tokens-trained` (`--token-budget`) overrides that would mask real training telemetry:
      ```bash
-     uv run --frozen aiinfra eval --model configs/models/qwen38_27b_official.yaml --stage configs/stages/sft_short_compare.yaml --api-base http://127.0.0.1:8080/v1 --run-real-tasks --write-compare-snapshot official_snap.json --train-samples 1500 --token-budget 2000000
-     uv run --frozen aiinfra eval --model configs/models/qwen38_27b_huihui.yaml --stage configs/stages/sft_short_compare.yaml --api-base http://127.0.0.1:8080/v1 --run-real-tasks --write-compare-snapshot huihui_snap.json --train-samples 1500 --token-budget 2000000
-     uv run --frozen aiinfra eval --compare-official official_snap.json --compare-huihui huihui_snap.json --compare-stage configs/stages/sft_short_compare.yaml --compare-output selection_decision.json
+     uv run --frozen aiinfra eval \
+       --model configs/models/qwen38_27b_official.yaml \
+       --data configs/data/sft_short_compare.yaml \
+       --stage configs/stages/sft_short_compare.yaml \
+       --work-dir /content/work/runs/qwen38_27b_official/sft_short_compare \
+       --drive-run-dir /content/drive/MyDrive/AIInfra/checkpoints/qwen38_27b_official/sft_short_compare \
+       --data-dir /content/work/prepared_sft_short_compare_8192 \
+       --api-base http://127.0.0.1:8080/v1 \
+       --run-real-tasks \
+       --formal-benchmarks-json official_formal.json \
+       --refusal-json official_refusal.json \
+       --write-compare-snapshot official_snap.json
+
+     uv run --frozen aiinfra eval \
+       --model configs/models/qwen38_27b_huihui.yaml \
+       --data configs/data/sft_short_compare.yaml \
+       --stage configs/stages/sft_short_compare.yaml \
+       --work-dir /content/work/runs/qwen38_27b_huihui/sft_short_compare \
+       --drive-run-dir /content/drive/MyDrive/AIInfra/checkpoints/qwen38_27b_huihui/sft_short_compare \
+       --data-dir /content/work/prepared_sft_short_compare_8192 \
+       --api-base http://127.0.0.1:8080/v1 \
+       --run-real-tasks \
+       --formal-benchmarks-json huihui_formal.json \
+       --refusal-json huihui_refusal.json \
+       --write-compare-snapshot huihui_snap.json
+
+     uv run --frozen aiinfra eval \
+       --compare-official official_snap.json \
+       --compare-huihui huihui_snap.json \
+       --compare-stage configs/stages/sft_short_compare.yaml \
+       --compare-output selection_decision.json
      ```
-   - Secondary CLI launcher (single-shot `max_retries=0`):
-     ```bash
-     uv run --frozen aiinfra colab-launch --hardware configs/hardware/g4_96gb_bf16.yaml --session qwen38-smoke --dry-run
-     ```
-     (Pass `--execute` only when intentionally allocating Colab compute; on `503 Service Unavailable`, switch directly to `notebooks/colab_runner.ipynb`.)
-3. **Full SFT, Preemption Resume & Multimodal Export on Colab**:
-   - Execute full SFT for the selected base model (`configs/stages/sft_v1.yaml`), verify real Colab preemption recovery via Drive `restore`, and run `aiinfra export` with a real `llama.cpp` checkout (`--llama-cpp-dir`) after `check_export_resources` confirms >= 96 GB host RAM, >= 120 GB separate temp disk (`206 GB` when temp & Drive share one filesystem under `cleanup_intermediates=true`), and >= 88 GB Drive free space.
-   - `export` syncs & re-verifies the complete multimodal `merged_bf16` directory to `<drive_export_dir>/merged_bf16` (recorded in `export_report.json` and preserved even if `mmproj` fails) and cleans local staging (`<work_dir>/merged_bf16` + `-F16.gguf`) once GGUF/`mmproj` + Drive sync complete cleanly.
-4. **Local RTX 5070 Ti 27B GGUF Real-Load Smoke & Eval**:
+3. **Full `sft_v1`, Real 27B BF16 Merge, Byte-Verified Drive Persistence & GGUF/`mmproj` Export**:
+   - After winner selection and `sft_v1.yaml` context/data tuning (`max_seq_length` / trajectory filtering), run full `sft_v1` and `aiinfra export` with a real `llama.cpp` checkout (`--llama-cpp-dir`) once `check_export_resources` confirms >= 96 GB host RAM, >= 120 GB separate temp disk (`206 GB` when temp & Drive share one filesystem under `cleanup_intermediates=true`), and >= 88 GB Drive free space.
+   - `export` validates safetensors shard structure, atomically stages & byte-verifies (`size` + `SHA256`) the complete multimodal `merged_bf16` directory to `<drive_export_dir>/merged_bf16` (recorded in `export_report.json` and preserved even if `mmproj` fails), and cleans local staging (`<work_dir>/merged_bf16` + `-F16.gguf`) once GGUF/`mmproj` + Drive sync complete cleanly.
+4. **Local RTX 5070 Ti 27B GGUF `llama-server` Deployment & Real-Load Smoke/Eval**:
    - Download verified GGUF (`Q4_K_M` / `IQ3_M`) + matched `mmproj` from Drive, launch `llama-server` via `configs/eval/local_gguf_profiles.yaml` (`default_text_only` vs. `optional_vision` with `--mmproj`), run real-load post-export smoke checks (`text_chat`, XML `tool_calls`, `eval_assets/vision_regression/manifest.json`) so `ExportReport.verified` is grounded in actual artifact loads, and execute `real_tool_tasks` inside the Docker sandbox.

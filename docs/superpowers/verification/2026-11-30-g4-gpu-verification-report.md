@@ -17,7 +17,7 @@
 | `ebaeb2c` | **External Review Fix #2**: Enforce safetensors shard structural/header/offset validation in `merger.py` + atomic staged Drive `merged_bf16` copy with byte-level `size` & `SHA256` verification before local cleanup | `pytest tests/test_export.py tests/test_cli_e2e.py` (`32 passed, -W error`) |
 | `23430c8` | **External Review Fix #1**: Eliminate fabricated `0.0` for unmeasured eval dimensions (`None` + `missing_dimensions` + `ComparisonIntegrityError`); auto-read real `trainer_state.json` & `dataset_manifest.json` telemetry; unify single-step post-optimizer token overshoot tolerance | Full non-Docker suite: `uv run --frozen pytest -q -W error -m "not docker"` → **`121 passed, 1 deselected`** (0 warnings) |
 | `e60da7c` | Ignore `unsloth_compiled_cache/` generated inside repo cwd during Colab runs | Live Colab Cell 3 clean-tree check passed |
-| `7c908cc` | Add reproducible `scripts/run_g4_short_compare_eval.py` for live G4 5-dimension + vision regression comparison | `py_compile` + import verified; currently executing on live G4 96GB |
+| `7c908cc` | Add initial `scripts/run_g4_short_compare_eval.py` prototype for live G4 5-dimension + vision regression comparison | `py_compile` + import verified; untrusted host-subprocess run is **not** accepted for final winner selection (see Section 4) |
 
 ---
 
@@ -46,7 +46,9 @@ Both candidates ran back-to-back on the same **G4 96GB** under identical config 
 
 - **Prepared 8192 Dataset (`dataset_manifest.json`)**:
   - `total_kept=893` (`train=715`, `val=89`, `test=89`, `thinking_ratio=70.10%`, `leakage_violations=0`)
-  - Per-source kept: `primus_reasoning` `500/500`, `toucan_1_5m` `267/300` (11% drop), `openthoughts_114k` `122/500` (3x vs 4096), `swe_smith_trajectories` `4/300` (98.7% exceed 8192 tokens; noted for full `sft_v1` 16384 context planning).
+  - Per-source kept: `primus_reasoning` `500/500`, `toucan_1_5m` `267/300` (11% drop), `openthoughts_114k` `122/500` (3x vs 4096), `swe_smith_trajectories` `4/300` (`98.7%` exceed 8192 tokens).
+  - **Scope & `sft_v1` Caveat**: Because `swe_smith_trajectories` contributed only **`4/893` (`~0.45%`)** of kept samples at `max_seq_length=8192`, these short-compare runs validate 27B BF16 SFT plumbing, DeltaNet LoRA targeting, token-budget stopping, and throughput scaling rather than full repo-level Agent specialization. Note that `configs/stages/sft_v1.yaml` is currently still set to `max_seq_length: 8192` and requires data/context tuning (e.g., raising to `16384` on G4 96GB or using shorter/filtered agent trajectories) prior to full `sft_v1`.
+  - **Artifact Storage Boundary**: Raw JSON artifacts (`dataset_manifest.json`, `trainer_state.json`, `latest_verified.json`) are persisted on Google Drive (`/MyDrive/AIInfra/...`) rather than committed verbatim into git.
 
 | Metric | Official (`Qwen/Qwen3.8-27B`) | Huihui (`Huihui-Qwen3.8-27B-abliterated`) |
 |---|---|---|
@@ -64,12 +66,12 @@ Both candidates ran back-to-back on the same **G4 96GB** under identical config 
 ## 4. Current Verification Boundaries (Honest Status)
 
 - **Verified on Real G4 96GB GPU**:
-  - Real `Qwen/Qwen3.8-27B` & `huihui-ai/Huihui-Qwen3.8-27B-abliterated` BF16 LoRA training via Unsloth + TRL
+  - Real `Qwen/Qwen3.8-27B` & `huihui-ai/Huihui-Qwen3.8-27B-abliterated` BF16 LoRA training via Unsloth + TRL (SFT plumbing & scaling; **not** full repo-level Agent specialization, since `swe_smith_trajectories` was `4/893 ≈ 0.45%` at `max_seq_length=8192` and `configs/stages/sft_v1.yaml` is still `8192`)
   - Real `Qwen3_5Tokenizer` ChatML assistant-only masking & 4-source HF data preparation
   - Pure language LoRA (all 64 layers incl. 48 DeltaNet layers, 0 vision parameters)
   - Real `max_token_budget` post-step stopping (`2,004,912` tokens at step 130)
-  - Real Drive atomic checkpoint persistence & SHA256 verification (`checkpoint-10/20`, `checkpoint-50/100/130`)
-- **In Progress / Pending Verification**:
-  - Live G4 5-dimension evaluation + vision regression (`scripts/run_g4_short_compare_eval.py`) & `selection_decision.json` (**currently executing on live G4 96GB**)
-  - Real cross-runtime Colab preemption resume on a fresh VM (CPU integration verified; live fresh-VM resume still pending)
-  - Real 27B BF16 merge, byte-verified Drive persistence, `Q4_K_M`/`IQ3_M` GGUF + `mmproj` export, and local RTX 5070 Ti `llama-server` validation (pending winner selection & full `sft_v1`)
+  - Real Drive atomic checkpoint persistence & SHA256 verification (`checkpoint-10/20`, `checkpoint-50/100/130`); raw JSON artifacts (`dataset_manifest.json`, `trainer_state.json`, `latest_verified.json`) are stored on Google Drive (`/MyDrive/AIInfra/...`) rather than committed verbatim in git
+- **Still NOT Verified / Pending**:
+  - **Docker-isolated real multi-turn Agent evaluation & final winner `selection_decision.json`**: The initial `scripts/run_g4_short_compare_eval.py` run executes model-generated code outside a Docker sandbox and is **NOT** used for final winner selection; final selection remains pending Docker-isolated evaluation and strict final-answer grading.
+  - **Fresh-VM cross-runtime Colab preemption resume**: Local CPU `SFTTrainer` interrupted-resume parity is verified; live fresh-VM resume purely from Google Drive `restore` remains pending.
+  - **Full `sft_v1` data/context tuning, real 27B BF16 merge, byte-verified Drive persistence, `Q4_K_M`/`IQ3_M` GGUF + `mmproj` export, and local RTX 5070 Ti `llama-server` deployment**: Pending winner selection and tuning `configs/stages/sft_v1.yaml` beyond the current `max_seq_length: 8192` limit (or filtering trajectories).
