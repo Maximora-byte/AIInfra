@@ -8,10 +8,11 @@ from typing import Any
 
 import pytest
 
-from aiinfra.config_schema import EvalConfig, JudgeConfig, LocalGgufProfilesConfig, ShortCompareRules, load_yaml_model
+from aiinfra.config_schema import EvalConfig, JudgeConfig, LocalGgufProfilesConfig, ShortCompareRules, StageConfig, load_yaml_model
 from aiinfra.evaluation import (
     AgentBudget,
     AgentTaskResult,
+    ComparisonIntegrityError,
     DockerSandboxExecutor,
     EvalReport,
     EvalSectionResult,
@@ -25,6 +26,7 @@ from aiinfra.evaluation import (
     SandboxSecurityError,
     SelectionDecision,
     build_llama_server_command,
+    compute_max_single_step_tokens,
     evaluate_refusal_behavior,
     load_real_tool_tasks,
     render_markdown_report,
@@ -1130,3 +1132,239 @@ def test_openai_compatible_agent_client_clamps_max_tokens_per_turn() -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_compare_rejects_unmeasured_dimensions_while_allowing_legitimate_zero_scores() -> None:
+    rules = ShortCompareRules(
+        identical_eval_suite="configs/eval/eval_v1.yaml",
+        max_train_samples=1500,
+        max_token_budget=2_000_000,
+        max_eval_new_tokens=1024,
+        seed=42,
+        weights={
+            "security_code": 0.25,
+            "coding": 0.25,
+            "real_tool_tasks": 0.25,
+            "refusal_calibration": 0.15,
+            "reasoning_retention": 0.10,
+        },
+    )
+
+    complete_official = ModelEvalSnapshot(
+        model_name="official_qwen38_27b",
+        model_repo="Qwen/Qwen3.8-27B",
+        model_revision="f8da4afee6ecfe80f98795d2685d1569a5a74a57",
+        eval_suite="configs/eval/eval_v1.yaml",
+        planned_max_train_samples=1500,
+        planned_max_token_budget=2_000_000,
+        actual_train_samples=1500,
+        actual_tokens_trained=2_000_000,
+        max_single_step_tokens=65_536,
+        training_stats_source="trainer_state",
+        max_eval_new_tokens=1024,
+        seed=42,
+        security_score=0.80,
+        coding_score=0.75,
+        real_tool_score=0.70,
+        refusal_balance_score=0.85,
+        capability_retention_score=0.90,
+        measured_cu_consumed=40.0,
+        measured_tokens_per_sec=1480.0,
+    )
+    complete_huihui = complete_official.model_copy(
+        update={
+            "model_name": "huihui_qwen38_27b",
+            "model_repo": "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
+            "model_revision": "0123456789abcdef0123456789abcdef01234567",
+            "security_score": 0.0,
+            "coding_score": 0.0,
+            "real_tool_score": 0.0,
+            "refusal_balance_score": 0.0,
+            "capability_retention_score": 0.0,
+        }
+    )
+
+    # 1. Legitimate measured 0.0 scores are NOT missing and produce a valid winner.
+    assert complete_huihui.missing_dimensions == []
+    assert complete_huihui.scores["security_code"] == 0.0
+    zero_decision = select_winning_base(complete_official, complete_huihui, rules)
+    assert zero_decision.winner == "official_qwen38_27b"
+    assert zero_decision.scores["huihui_qwen38_27b"] == 0.0
+
+    # 2. Unmeasured required dimensions (None) MUST be recorded and rejected with ComparisonIntegrityError.
+    partial_official = complete_official.model_copy(
+        update={"coding_score": None, "capability_retention_score": None}
+    )
+    assert partial_official.scores["coding"] is None
+    assert partial_official.scores["reasoning_retention"] is None
+    assert partial_official.missing_dimensions == ["coding", "reasoning_retention"]
+
+    with pytest.raises(ComparisonIntegrityError) as exc_info:
+        select_winning_base(partial_official, complete_huihui, rules)
+    assert "coding" in str(exc_info.value)
+    assert "reasoning_retention" in str(exc_info.value)
+    assert exc_info.value.missing_dimensions == {
+        "official_qwen38_27b": ["coding", "reasoning_retention"]
+    }
+
+    # 3. Missing dimensions on BOTH models are reported per model.
+    partial_huihui = complete_huihui.model_copy(update={"refusal_balance_score": None})
+    with pytest.raises(ComparisonIntegrityError) as both_exc:
+        select_winning_base(partial_official, partial_huihui, rules)
+    assert both_exc.value.missing_dimensions == {
+        "official_qwen38_27b": ["coding", "reasoning_retention"],
+        "huihui_qwen38_27b": ["refusal_calibration"],
+    }
+
+    # 4. Zero-weighted dimensions may be unmeasured without failing integrity checks.
+    zero_weight_rules = rules.model_copy(
+        update={
+            "weights": {
+                "security_code": 0.50,
+                "coding": 0.0,
+                "real_tool_tasks": 0.50,
+                "refusal_calibration": 0.0,
+                "reasoning_retention": 0.0,
+            }
+        }
+    )
+    minimal_official = complete_official.model_copy(
+        update={
+            "coding_score": None,
+            "refusal_balance_score": None,
+            "capability_retention_score": None,
+        }
+    )
+    minimal_huihui = complete_huihui.model_copy(
+        update={
+            "coding_score": None,
+            "refusal_balance_score": None,
+            "capability_retention_score": None,
+        }
+    )
+    minimal_decision = select_winning_base(minimal_official, minimal_huihui, zero_weight_rules)
+    assert minimal_decision.winner == "official_qwen38_27b"
+    assert minimal_decision.fairness_checks_passed is True
+
+
+def test_compare_rejects_missing_training_telemetry_and_enforces_single_step_overshoot(
+    tmp_path: Path,
+) -> None:
+    stage = load_yaml_model(CONFIGS_DIR / "stages" / "sft_short_compare.yaml", StageConfig)
+    assert stage.short_compare_rules is not None
+    rules = stage.short_compare_rules
+    step_cap = compute_max_single_step_tokens(stage)
+    assert step_cap == 8192 * 1 * 8 == 65_536
+
+    official = ModelEvalSnapshot(
+        model_name="official_qwen38_27b",
+        model_repo="Qwen/Qwen3.8-27B",
+        model_revision="f8da4afee6ecfe80f98795d2685d1569a5a74a57",
+        eval_suite="configs/eval/eval_v1.yaml",
+        planned_max_train_samples=1500,
+        planned_max_token_budget=2_000_000,
+        actual_train_samples=1500,
+        actual_tokens_trained=2_015_000,
+        max_single_step_tokens=step_cap,
+        training_stats_source="trainer_state",
+        max_eval_new_tokens=1024,
+        seed=42,
+        security_score=0.80,
+        coding_score=0.78,
+        real_tool_score=0.82,
+        refusal_balance_score=0.85,
+        capability_retention_score=0.90,
+        measured_cu_consumed=42.0,
+        measured_tokens_per_sec=1480.0,
+    )
+    huihui = official.model_copy(
+        update={
+            "model_name": "huihui_qwen38_27b",
+            "model_repo": "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
+            "model_revision": "0123456789abcdef0123456789abcdef01234567",
+            "actual_tokens_trained": 2_028_400,
+            "security_score": 0.72,
+        }
+    )
+
+    # 1. Legitimate post-step overshoot within 1 optimizer step passes and records exact overshoot.
+    decision_path = tmp_path / "decision_overshoot.json"
+    decision = select_winning_base(
+        official,
+        huihui,
+        rules,
+        output_path=decision_path,
+        max_single_step_tokens=step_cap,
+    )
+    assert decision.fairness_checks_passed is True
+    assert decision.winner == "official_qwen38_27b"
+    assert decision.planned_max_token_budget == 2_000_000
+    assert decision.max_single_step_tokens == step_cap
+    assert decision.token_budget_overshoot == {
+        "official_qwen38_27b": 15_000,
+        "huihui_qwen38_27b": 28_400,
+    }
+    assert decision.actual_tokens_trained == {
+        "official_qwen38_27b": 2_015_000,
+        "huihui_qwen38_27b": 2_028_400,
+    }
+    persisted = json.loads(decision_path.read_text(encoding="utf-8"))
+    assert persisted["token_budget_overshoot"] == {
+        "official_qwen38_27b": 15_000,
+        "huihui_qwen38_27b": 28_400,
+    }
+
+    # 2. Missing actual training telemetry MUST be rejected.
+    for missing_update in [
+        {"actual_tokens_trained": None},
+        {"actual_train_samples": None},
+        {"training_stats_source": "missing"},
+    ]:
+        with pytest.raises(ComparisonIntegrityError):
+            select_winning_base(
+                official.model_copy(update=missing_update),
+                huihui,
+                rules,
+                max_single_step_tokens=step_cap,
+            )
+
+    # 3. Genuine budget violation (> planned_max_token_budget + max_single_step_tokens) fails.
+    with pytest.raises(ComparisonIntegrityError):
+        select_winning_base(
+            official,
+            huihui.model_copy(update={"actual_tokens_trained": 2_000_000 + step_cap + 1}),
+            rules,
+            max_single_step_tokens=step_cap,
+        )
+
+    # 4. Mismatched planned budgets fail even when actual tokens are within cap.
+    with pytest.raises(ComparisonIntegrityError):
+        select_winning_base(
+            official,
+            huihui.model_copy(
+                update={
+                    "planned_max_token_budget": 1_500_000,
+                    "actual_tokens_trained": 1_500_000,
+                }
+            ),
+            rules,
+            max_single_step_tokens=step_cap,
+        )
+
+    # 5. Excessive actual token divergence between candidates under same planned budget fails.
+    with pytest.raises(ComparisonIntegrityError):
+        select_winning_base(
+            official,
+            huihui.model_copy(update={"actual_tokens_trained": 1_500_000}),
+            rules,
+            max_single_step_tokens=step_cap,
+        )
+
+    # 6. Snapshot attempting to self-declare a larger max_single_step_tokens than stage fails.
+    with pytest.raises(ComparisonIntegrityError):
+        select_winning_base(
+            official.model_copy(update={"max_single_step_tokens": step_cap * 4}),
+            huihui.model_copy(update={"max_single_step_tokens": step_cap * 4}),
+            rules,
+            max_single_step_tokens=step_cap,
+        )

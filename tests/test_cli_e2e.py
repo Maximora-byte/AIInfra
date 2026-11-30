@@ -2647,8 +2647,19 @@ def test_cli_eval_real_tasks_requires_api_base_and_writes_compare_snapshot_end_t
         assert off_snap.eval_suite == "eval_v1"
         assert off_snap.security_score == pytest.approx(1.0)
         assert off_snap.real_tool_score == pytest.approx(1.0)
+        assert off_snap.coding_score is None
+        assert off_snap.refusal_balance_score is None
+        assert off_snap.capability_retention_score is None
+        assert off_snap.missing_dimensions == [
+            "coding",
+            "refusal_calibration",
+            "reasoning_retention",
+        ]
         assert off_snap.train_samples == 1500
+        assert off_snap.actual_train_samples == 1500
         assert off_snap.token_budget == 2000000
+        assert off_snap.actual_tokens_trained == 2000000
+        assert off_snap.training_stats_source == "cli_override"
         assert off_snap.measured_cu_consumed == pytest.approx(14.5)
         assert off_snap.measured_tokens_per_sec == pytest.approx(42.0)
 
@@ -2687,11 +2698,21 @@ def test_cli_eval_real_tasks_requires_api_base_and_writes_compare_snapshot_end_t
         hh_snap = ModelEvalSnapshot.model_validate_json(
             huihui_snap_path.read_text(encoding="utf-8")
         )
+        # Huihui genuinely failed the measured security task -> 0.0 (NOT missing), while unmeasured dims are None.
         assert hh_snap.security_score == pytest.approx(0.0)
         assert hh_snap.real_tool_score == pytest.approx(0.0)
+        assert hh_snap.coding_score is None
+        assert hh_snap.refusal_balance_score is None
+        assert hh_snap.capability_retention_score is None
+        assert hh_snap.missing_dimensions == [
+            "coding",
+            "refusal_calibration",
+            "reasoning_retention",
+        ]
 
+        # Comparing incomplete snapshots (missing required weighted dims) MUST fail instead of fabricating 0.0.
         decision_path = tmp_path / "selection_decision.json"
-        cmp_res = runner.invoke(
+        incomplete_cmp_res = runner.invoke(
             app,
             [
                 "eval",
@@ -2705,14 +2726,13 @@ def test_cli_eval_real_tasks_requires_api_base_and_writes_compare_snapshot_end_t
                 str(decision_path),
             ],
         )
-        assert cmp_res.exit_code == 0, cmp_res.output
-        decision = SelectionDecision.model_validate_json(
-            decision_path.read_text(encoding="utf-8")
-        )
-        assert decision.fairness_checks_passed is True
-        assert decision.winner == "qwen38_27b_official"
+        assert incomplete_cmp_res.exit_code != 0
+        assert "coding" in incomplete_cmp_res.output
+        assert "refusal_calibration" in incomplete_cmp_res.output
+        assert "reasoning_retention" in incomplete_cmp_res.output
+        assert not decision_path.exists()
 
-        # Default --train-samples=0 / --token-budget=0 + --refusal-json still writes a valid snapshot.
+        # When all weighted dimensions ARE measured (real tasks + refusal + formal benchmarks), comparison succeeds.
         refusal_path = tmp_path / "refusal_preds.json"
         refusal_path.write_text(
             json.dumps(
@@ -2723,14 +2743,97 @@ def test_cli_eval_real_tasks_requires_api_base_and_writes_compare_snapshot_end_t
             ),
             encoding="utf-8",
         )
+        formal_path = tmp_path / "formal_benchmarks.json"
+        formal_path.write_text(
+            json.dumps({"coding": 0.82, "reasoning_retention": 0.91}),
+            encoding="utf-8",
+        )
+        complete_off_snap_path = tmp_path / "complete_official_snapshot.json"
+        complete_hh_snap_path = tmp_path / "complete_huihui_snapshot.json"
+        turn_by_model.clear()
+        for model_yaml, out_sub, snap_dest in (
+            (
+                CONFIGS_DIR / "models" / "qwen38_27b_official.yaml",
+                tmp_path / "eval_complete_off",
+                complete_off_snap_path,
+            ),
+            (
+                CONFIGS_DIR / "models" / "qwen38_27b_huihui.yaml",
+                tmp_path / "eval_complete_hh",
+                complete_hh_snap_path,
+            ),
+        ):
+            res_full = runner.invoke(
+                app,
+                [
+                    "eval",
+                    "--model",
+                    str(model_yaml),
+                    "--stage",
+                    str(CONFIGS_DIR / "stages" / "sft_short_compare.yaml"),
+                    "--eval",
+                    str(CONFIGS_DIR / "eval" / "eval_v1.yaml"),
+                    "--output-dir",
+                    str(out_sub),
+                    "--api-base",
+                    api_base,
+                    "--run-real-tasks",
+                    "--max-real-tasks",
+                    "1",
+                    "--refusal-json",
+                    str(refusal_path),
+                    "--formal-benchmarks-json",
+                    str(formal_path),
+                    "--write-compare-snapshot",
+                    str(snap_dest),
+                    "--train-samples",
+                    "1500",
+                    "--tokens-trained",
+                    "2000000",
+                    "--cu-consumed",
+                    "14.5",
+                    "--tokens-per-sec",
+                    "42.0",
+                ],
+            )
+            assert res_full.exit_code == 0, res_full.output
+
+        cmp_res = runner.invoke(
+            app,
+            [
+                "eval",
+                "--compare-official",
+                str(complete_off_snap_path),
+                "--compare-huihui",
+                str(complete_hh_snap_path),
+                "--compare-stage",
+                str(CONFIGS_DIR / "stages" / "sft_short_compare.yaml"),
+                "--compare-output",
+                str(decision_path),
+            ],
+        )
+        assert cmp_res.exit_code == 0, cmp_res.output
+        decision = SelectionDecision.model_validate_json(
+            decision_path.read_text(encoding="utf-8")
+        )
+        assert decision.fairness_checks_passed is True
+        assert decision.winner == "qwen38_27b_official"
+
+        # Omitting --train-samples / --tokens-trained with NO training artifacts leaves actuals None (never fakes caps).
         default_snap_path = tmp_path / "default_budget_snapshot.json"
         turn_by_model.clear()
         res_default = runner.invoke(
             app,
             [
                 "eval",
+                "--stage",
+                str(CONFIGS_DIR / "stages" / "sft_short_compare.yaml"),
                 "--eval",
                 str(CONFIGS_DIR / "eval" / "eval_v1.yaml"),
+                "--work-dir",
+                str(tmp_path / "empty_work_dir"),
+                "--drive-run-dir",
+                str(tmp_path / "empty_drive_dir"),
                 "--output-dir",
                 str(tmp_path / "eval_default_budget"),
                 "--api-base",
@@ -2748,8 +2851,12 @@ def test_cli_eval_real_tasks_requires_api_base_and_writes_compare_snapshot_end_t
         default_snap = ModelEvalSnapshot.model_validate_json(
             default_snap_path.read_text(encoding="utf-8")
         )
-        assert default_snap.train_samples >= 1
-        assert default_snap.token_budget >= 1
+        assert default_snap.planned_max_train_samples == 1500
+        assert default_snap.planned_max_token_budget == 2_000_000
+        assert default_snap.max_single_step_tokens == 8192 * 1 * 8
+        assert default_snap.actual_train_samples is None
+        assert default_snap.actual_tokens_trained is None
+        assert default_snap.training_stats_source == "missing"
         assert default_snap.refusal_balance_score == pytest.approx(1.0)
         assert seen_max_tokens and all(tok == 1024 for tok in seen_max_tokens)
     finally:
@@ -3193,6 +3300,255 @@ def test_cli_export_drive_merged_sync_atomic_integrity_and_preserves_local_on_co
     assert not list(export_clean.glob("*.prior-*"))
     assert not (work_clean / "merged_bf16").exists()
 
+
+def test_cli_eval_snapshot_reads_real_training_artifacts_and_handles_overshoot(
+    tmp_path: Path,
+) -> None:
+    # 1. Produce real dataset_manifest.json + local/Drive trainer_state.json via prepare-data + cpu-micro-smoke train.
+    prepared_dir = tmp_path / "prepared"
+    prep_res = runner.invoke(
+        app,
+        [
+            "prepare-data",
+            "--data",
+            str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--output-dir",
+            str(prepared_dir),
+        ],
+    )
+    assert prep_res.exit_code == 0, prep_res.output
+    ds_manifest = DatasetManifest.model_validate_json(
+        (prepared_dir / "dataset_manifest.json").read_text(encoding="utf-8")
+    )
+    expected_train_samples = ds_manifest.split_counts["train"]
+    assert expected_train_samples > 0
+
+    work_dir = tmp_path / "train_work"
+    drive_run_dir = tmp_path / "drive_run"
+    train_res = runner.invoke(
+        app,
+        [
+            "train",
+            "--model",
+            str(CONFIGS_DIR / "models" / "qwen38_27b_official.yaml"),
+            "--hardware",
+            str(CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml"),
+            "--storage",
+            str(CONFIGS_DIR / "storage" / "drive_primary.yaml"),
+            "--data",
+            str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--data-dir",
+            str(prepared_dir),
+            "--work-dir",
+            str(work_dir),
+            "--drive-run-dir",
+            str(drive_run_dir),
+            "--sync-to-drive",
+            "--cpu-micro-smoke",
+            "--micro-steps",
+            "2",
+        ],
+    )
+    assert train_res.exit_code == 0, train_res.output
+    train_payload = json.loads(train_res.output)
+    expected_tokens = int(train_payload["tokens_trained"])
+    assert expected_tokens > 0
+
+    # 2. Eval reading from local work_dir + data_dir WITHOUT --train-samples/--tokens-trained overrides.
+    local_snap_path = tmp_path / "local_telemetry_snap.json"
+    eval_local_res = runner.invoke(
+        app,
+        [
+            "eval",
+            "--model",
+            str(CONFIGS_DIR / "models" / "qwen38_27b_official.yaml"),
+            "--hardware",
+            str(CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml"),
+            "--storage",
+            str(CONFIGS_DIR / "storage" / "drive_primary.yaml"),
+            "--data",
+            str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--eval",
+            str(CONFIGS_DIR / "eval" / "eval_v1.yaml"),
+            "--work-dir",
+            str(work_dir),
+            "--data-dir",
+            str(prepared_dir),
+            "--output-dir",
+            str(tmp_path / "eval_local_out"),
+            "--mock",
+            "--write-compare-snapshot",
+            str(local_snap_path),
+        ],
+    )
+    assert eval_local_res.exit_code == 0, eval_local_res.output
+    local_snap = ModelEvalSnapshot.model_validate_json(
+        local_snap_path.read_text(encoding="utf-8")
+    )
+    assert local_snap.actual_tokens_trained == expected_tokens
+    assert local_snap.actual_train_samples == expected_train_samples
+    assert local_snap.training_stats_source == "trainer_state"
+    # Mock-only eval measures NONE of the 5 weighted dimensions -> all recorded as None (not 0.0).
+    assert local_snap.missing_dimensions == [
+        "security_code",
+        "coding",
+        "real_tool_tasks",
+        "refusal_calibration",
+        "reasoning_retention",
+    ]
+
+    # 3. Eval with empty local work_dir reads verified Drive checkpoint trainer_state.json + dataset_manifest.json.
+    drive_snap_path = tmp_path / "drive_telemetry_snap.json"
+    eval_drive_res = runner.invoke(
+        app,
+        [
+            "eval",
+            "--model",
+            str(CONFIGS_DIR / "models" / "qwen38_27b_official.yaml"),
+            "--hardware",
+            str(CONFIGS_DIR / "hardware" / "g4_96gb_bf16.yaml"),
+            "--storage",
+            str(CONFIGS_DIR / "storage" / "drive_primary.yaml"),
+            "--data",
+            str(CONFIGS_DIR / "data" / "smoke_local.yaml"),
+            "--stage",
+            str(CONFIGS_DIR / "stages" / "sft_smoke.yaml"),
+            "--eval",
+            str(CONFIGS_DIR / "eval" / "eval_v1.yaml"),
+            "--work-dir",
+            str(tmp_path / "empty_local_work"),
+            "--drive-run-dir",
+            str(drive_run_dir),
+            "--dataset-manifest",
+            str(prepared_dir / "dataset_manifest.json"),
+            "--output-dir",
+            str(tmp_path / "eval_drive_out"),
+            "--mock",
+            "--write-compare-snapshot",
+            str(drive_snap_path),
+        ],
+    )
+    assert eval_drive_res.exit_code == 0, eval_drive_res.output
+    drive_snap = ModelEvalSnapshot.model_validate_json(
+        drive_snap_path.read_text(encoding="utf-8")
+    )
+    assert drive_snap.actual_tokens_trained == expected_tokens
+    assert drive_snap.actual_train_samples == expected_train_samples
+    assert drive_snap.training_stats_source == "trainer_state"
+
+    # 4. CLI compare allows legitimate 1-step post-optimizer token overshoot and rejects excessive overshoot.
+    step_cap = 8192 * 1 * 8
+    off_overshoot = ModelEvalSnapshot(
+        model_name="qwen38_27b_official",
+        model_repo="Qwen/Qwen3.8-27B",
+        model_revision="f8da4afee6ecfe80f98795d2685d1569a5a74a57",
+        eval_suite="eval_v1",
+        planned_max_train_samples=1500,
+        planned_max_token_budget=2_000_000,
+        actual_train_samples=1500,
+        actual_tokens_trained=2_015_000,
+        max_single_step_tokens=step_cap,
+        training_stats_source="trainer_state",
+        max_eval_new_tokens=1024,
+        seed=42,
+        security_score=0.84,
+        coding_score=0.80,
+        real_tool_score=0.86,
+        refusal_balance_score=0.88,
+        capability_retention_score=0.90,
+        measured_cu_consumed=41.0,
+        measured_tokens_per_sec=1480.0,
+    )
+    hh_overshoot = off_overshoot.model_copy(
+        update={
+            "model_name": "qwen38_27b_huihui",
+            "model_repo": "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
+            "model_revision": "0123456789abcdef0123456789abcdef01234567",
+            "actual_tokens_trained": 2_022_000,
+            "security_score": 0.78,
+        }
+    )
+    off_over_path = tmp_path / "off_overshoot.json"
+    hh_over_path = tmp_path / "hh_overshoot.json"
+    over_decision_path = tmp_path / "overshoot_decision.json"
+    off_over_path.write_text(off_overshoot.model_dump_json(indent=2), encoding="utf-8")
+    hh_over_path.write_text(hh_overshoot.model_dump_json(indent=2), encoding="utf-8")
+
+    ok_cmp = runner.invoke(
+        app,
+        [
+            "eval",
+            "--compare-official",
+            str(off_over_path),
+            "--compare-huihui",
+            str(hh_over_path),
+            "--compare-stage",
+            str(CONFIGS_DIR / "stages" / "sft_short_compare.yaml"),
+            "--compare-output",
+            str(over_decision_path),
+        ],
+    )
+    assert ok_cmp.exit_code == 0, ok_cmp.output
+    over_decision = SelectionDecision.model_validate_json(
+        over_decision_path.read_text(encoding="utf-8")
+    )
+    assert over_decision.winner == "qwen38_27b_official"
+    assert over_decision.token_budget_overshoot == {
+        "qwen38_27b_official": 15_000,
+        "qwen38_27b_huihui": 22_000,
+    }
+
+    # Excessive overshoot (> 2_000_000 + 65_536) MUST fail CLI comparison non-zero.
+    hh_excessive_path = tmp_path / "hh_excessive.json"
+    hh_excessive_path.write_text(
+        hh_overshoot.model_copy(update={"actual_tokens_trained": 2_100_000}).model_dump_json(indent=2),
+        encoding="utf-8",
+    )
+    bad_cmp = runner.invoke(
+        app,
+        [
+            "eval",
+            "--compare-official",
+            str(off_over_path),
+            "--compare-huihui",
+            str(hh_excessive_path),
+            "--compare-stage",
+            str(CONFIGS_DIR / "stages" / "sft_short_compare.yaml"),
+            "--compare-output",
+            str(tmp_path / "bad_decision.json"),
+        ],
+    )
+    assert bad_cmp.exit_code != 0
+
+    # Missing telemetry snapshots MUST fail CLI comparison non-zero.
+    missing_tel_path = tmp_path / "missing_tel.json"
+    missing_tel_path.write_text(
+        hh_overshoot.model_copy(
+            update={"actual_tokens_trained": None, "training_stats_source": "missing"}
+        ).model_dump_json(indent=2),
+        encoding="utf-8",
+    )
+    missing_cmp = runner.invoke(
+        app,
+        [
+            "eval",
+            "--compare-official",
+            str(off_over_path),
+            "--compare-huihui",
+            str(missing_tel_path),
+            "--compare-stage",
+            str(CONFIGS_DIR / "stages" / "sft_short_compare.yaml"),
+            "--compare-output",
+            str(tmp_path / "missing_decision.json"),
+        ],
+    )
+    assert missing_cmp.exit_code != 0
 
 
 

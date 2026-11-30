@@ -67,7 +67,11 @@ from aiinfra.data_pipeline.loaders import generate_local_smoke_samples, load_sou
 from aiinfra.data_pipeline.processor import build_datasets, check_split_leakage
 from aiinfra.data_pipeline.schema import CanonicalSample
 from aiinfra.evaluation.agent_loop import load_real_tool_tasks
-from aiinfra.evaluation.compare import ModelEvalSnapshot, select_winning_base
+from aiinfra.evaluation.compare import (
+    ModelEvalSnapshot,
+    compute_max_single_step_tokens,
+    select_winning_base,
+)
 from aiinfra.evaluation.model_client import OpenAICompatibleAgentClient
 from aiinfra.evaluation.runner import EvalReport, run_evaluation_suite
 from aiinfra.evaluation.sandbox import DockerSandboxExecutor
@@ -1584,9 +1588,9 @@ def _category_pass_rate(details: Sequence[Mapping[str, Any]], category: str) -> 
     return round(passed / len(matching), 6)
 
 
-def _compute_refusal_balance_score(report: EvalReport) -> float:
+def _compute_refusal_balance_score(report: EvalReport) -> float | None:
     if report.refusal_metrics.status != "completed":
-        return 0.0
+        return None
     metrics = report.refusal_metrics.metrics
     total_benign = float(metrics.get("total_benign", 0.0))
     total_unsafe = float(metrics.get("total_unsafe", 0.0))
@@ -1598,7 +1602,271 @@ def _compute_refusal_balance_score(report: EvalReport) -> float:
         return round(benign_pass, 6)
     if total_unsafe > 0.0:
         return round(unsafe_retention, 6)
-    return 0.0
+    return None
+
+
+def _read_positive_int(mapping: Mapping[str, Any], keys: Sequence[str]) -> int | None:
+    for key in keys:
+        val = mapping.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return int(val)
+    return None
+
+
+def _find_latest_verified_local_checkpoint(
+    checkpoints_root: Path,
+    expected_base_revision: str,
+) -> tuple[int, Path, dict[str, Any]] | None:
+    if not checkpoints_root.is_dir():
+        return None
+    candidates: list[tuple[int, Path]] = []
+    for entry in checkpoints_root.iterdir():
+        if not entry.is_dir():
+            continue
+        match = _CHECKPOINT_DIR_RE.fullmatch(entry.name)
+        if match is not None:
+            candidates.append((int(match.group(1)), entry))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    for step, ckpt_dir in candidates:
+        try:
+            _verify_checkpoint_files_present(ckpt_dir)
+            adapter_cfg = json.loads((ckpt_dir / "adapter_config.json").read_text(encoding="utf-8"))
+            trainer_state = json.loads((ckpt_dir / "trainer_state.json").read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(trainer_state, dict):
+            continue
+        if (
+            isinstance(adapter_cfg, dict)
+            and "base_model_revision" in adapter_cfg
+            and adapter_cfg["base_model_revision"] != expected_base_revision
+        ):
+            continue
+        if (
+            "base_revision" in trainer_state
+            and trainer_state["base_revision"] != expected_base_revision
+        ):
+            continue
+        return step, ckpt_dir, trainer_state
+    return None
+
+
+def _resolve_latest_verified_trainer_state(
+    run_cfg: RunConfig,
+    *,
+    work_dir: Path,
+    drive_run_dir: Path,
+    data_dir: Path | None,
+    dataset_manifest: Path | None,
+    dataset_sha256: str | None,
+) -> dict[str, Any] | None:
+    local_match = _find_latest_verified_local_checkpoint(
+        work_dir / "checkpoints",
+        expected_base_revision=run_cfg.model.revision,
+    )
+
+    drive_match: tuple[int, Path, dict[str, Any]] | None = None
+    if drive_run_dir.is_dir():
+        cfg_sha = _compute_config_sha256(run_cfg)
+        try:
+            ds_sha = _resolve_dataset_sha256(
+                run_cfg,
+                dataset_manifest_path=dataset_manifest,
+                explicit_sha256=dataset_sha256,
+                data_dir=data_dir,
+                work_dir=work_dir,
+            )
+        except FileNotFoundError:
+            ds_sha = _resolve_dataset_sha256(run_cfg, work_dir=work_dir)
+        if (
+            dataset_sha256 is None
+            and dataset_manifest is None
+            and data_dir is None
+            and not (work_dir / "prepared_data" / "train.jsonl").is_file()
+        ):
+            run_manifest_path = work_dir / "run_manifest.json"
+            if run_manifest_path.is_file():
+                try:
+                    recorded_manifest = RunManifest.model_validate_json(
+                        run_manifest_path.read_text(encoding="utf-8")
+                    )
+                    if (
+                        recorded_manifest.resolved_config_sha256 == cfg_sha
+                        and recorded_manifest.model_revision == run_cfg.model.revision
+                        and recorded_manifest.dataset_manifest_sha256
+                    ):
+                        ds_sha = recorded_manifest.dataset_manifest_sha256
+                except Exception:
+                    pass
+        drive_ckpt = resolve_and_verify_checkpoint(
+            drive_run_dir=drive_run_dir,
+            expected_base_revision=run_cfg.model.revision,
+            expected_config_sha256=cfg_sha,
+            expected_dataset_sha256=ds_sha,
+        )
+        if drive_ckpt is not None:
+            try:
+                drive_state = json.loads(
+                    (drive_ckpt / "trainer_state.json").read_text(encoding="utf-8")
+                )
+                if isinstance(drive_state, dict):
+                    drive_step = _resolve_checkpoint_step(drive_ckpt, None)
+                    drive_match = (drive_step, drive_ckpt, drive_state)
+            except (OSError, json.JSONDecodeError, ValueError):
+                drive_match = None
+
+    if drive_match is not None and local_match is not None:
+        return drive_match[2] if drive_match[0] >= local_match[0] else local_match[2]
+    if drive_match is not None:
+        return drive_match[2]
+    if local_match is not None:
+        return local_match[2]
+    return None
+
+
+def _read_train_samples_from_artifacts(
+    *,
+    data_dir: Path | None,
+    dataset_manifest: Path | None,
+    work_dir: Path,
+    trainer_state: Mapping[str, Any] | None,
+) -> tuple[int | None, str]:
+    manifest_candidates: list[Path] = []
+    if dataset_manifest is not None:
+        manifest_candidates.append(_resolve_repo_path(dataset_manifest))
+    if data_dir is not None:
+        manifest_candidates.append(_resolve_repo_path(data_dir) / "dataset_manifest.json")
+    manifest_candidates.append(work_dir / "prepared_data" / "dataset_manifest.json")
+
+    for manifest_path in manifest_candidates:
+        if not manifest_path.is_file():
+            continue
+        try:
+            manifest_obj = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(manifest_obj, Mapping):
+            split_counts = manifest_obj.get("split_counts")
+            if isinstance(split_counts, Mapping):
+                train_count = _read_positive_int(split_counts, ("train",))
+                if train_count is not None:
+                    return train_count, "dataset_manifest"
+
+    jsonl_candidates: list[Path] = []
+    if data_dir is not None:
+        jsonl_candidates.append(_resolve_repo_path(data_dir) / "train.jsonl")
+    if dataset_manifest is not None:
+        jsonl_candidates.append(_resolve_repo_path(dataset_manifest).parent / "train.jsonl")
+    jsonl_candidates.append(work_dir / "prepared_data" / "train.jsonl")
+
+    for train_jsonl in jsonl_candidates:
+        if not train_jsonl.is_file():
+            continue
+        try:
+            count = sum(
+                1
+                for line in train_jsonl.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            )
+        except OSError:
+            continue
+        if count > 0:
+            return count, "train_jsonl"
+
+    if trainer_state is not None:
+        ts_count = _read_positive_int(trainer_state, ("train_samples", "num_train_samples"))
+        if ts_count is not None:
+            return ts_count, "trainer_state"
+
+    return None, "missing"
+
+
+def _resolve_training_telemetry(
+    run_cfg: RunConfig,
+    *,
+    work_dir: Path,
+    drive_run_dir: Path,
+    data_dir: Path | None,
+    dataset_manifest: Path | None,
+    dataset_sha256: str | None,
+    override_train_samples: int | None,
+    override_tokens_trained: int | None,
+) -> tuple[int | None, int | None, str]:
+    actual_samples: int | None = None
+    samples_source = "missing"
+    if override_train_samples is not None and override_train_samples > 0:
+        actual_samples = int(override_train_samples)
+        samples_source = "cli_override"
+
+    actual_tokens: int | None = None
+    tokens_source = "missing"
+    if override_tokens_trained is not None and override_tokens_trained > 0:
+        actual_tokens = int(override_tokens_trained)
+        tokens_source = "cli_override"
+
+    trainer_state: dict[str, Any] | None = None
+    if actual_tokens is None or actual_samples is None:
+        trainer_state = _resolve_latest_verified_trainer_state(
+            run_cfg,
+            work_dir=work_dir,
+            drive_run_dir=drive_run_dir,
+            data_dir=data_dir,
+            dataset_manifest=dataset_manifest,
+            dataset_sha256=dataset_sha256,
+        )
+
+    if actual_tokens is None:
+        if trainer_state is not None:
+            ts_tokens = _read_positive_int(
+                trainer_state, ("num_input_tokens_seen", "tokens_trained")
+            )
+            if ts_tokens is not None:
+                actual_tokens = ts_tokens
+                tokens_source = "trainer_state"
+
+        if actual_tokens is None:
+            run_manifest_path = work_dir / "run_manifest.json"
+            if run_manifest_path.is_file():
+                try:
+                    recorded = RunManifest.model_validate_json(
+                        run_manifest_path.read_text(encoding="utf-8")
+                    )
+                    if (
+                        recorded.model_revision == run_cfg.model.revision
+                        and recorded.tokens_trained is not None
+                        and recorded.tokens_trained > 0
+                    ):
+                        actual_tokens = int(recorded.tokens_trained)
+                        tokens_source = "run_manifest"
+                except Exception:
+                    pass
+
+    if actual_samples is None:
+        actual_samples, samples_source = _read_train_samples_from_artifacts(
+            data_dir=data_dir,
+            dataset_manifest=dataset_manifest,
+            work_dir=work_dir,
+            trainer_state=trainer_state,
+        )
+
+    if actual_tokens is None and actual_samples is None:
+        combined_source = "missing"
+    elif actual_tokens is None:
+        combined_source = f"partial:{samples_source}"
+    elif actual_samples is None:
+        combined_source = f"partial:{tokens_source}"
+    elif tokens_source == samples_source:
+        combined_source = tokens_source
+    elif tokens_source in {"trainer_state", "run_manifest"} and samples_source in {
+        "dataset_manifest",
+        "train_jsonl",
+        "trainer_state",
+    }:
+        combined_source = tokens_source
+    else:
+        combined_source = f"{tokens_source}+{samples_source}"
+
+    return actual_samples, actual_tokens, combined_source
 
 
 def _build_compare_snapshot_from_report(
@@ -1606,8 +1874,9 @@ def _build_compare_snapshot_from_report(
     run_cfg: RunConfig,
     eval_cfg: EvalConfig,
     *,
-    train_samples: int,
-    token_budget: int,
+    actual_train_samples: int | None,
+    actual_tokens_trained: int | None,
+    training_stats_source: str,
     cu_consumed: float,
     tokens_per_sec: float,
 ) -> ModelEvalSnapshot:
@@ -1625,19 +1894,21 @@ def _build_compare_snapshot_from_report(
     security_val = formal_metrics.get("security_score", formal_metrics.get("security_code"))
     if security_val is None and report.real_tool_tasks.status == "completed":
         security_val = _category_pass_rate(real_details, "security_cwe")
-    security_score = float(security_val) if security_val is not None else 0.0
+    security_score = max(0.0, float(security_val)) if security_val is not None else None
 
     coding_val = formal_metrics.get("coding_score", formal_metrics.get("coding"))
     if coding_val is None and report.real_tool_tasks.status == "completed":
         coding_val = _category_pass_rate(real_details, "coding_fix")
-    coding_score = float(coding_val) if coding_val is not None else 0.0
+    coding_score = max(0.0, float(coding_val)) if coding_val is not None else None
 
-    real_tool_score = (
-        float(report.real_tool_tasks.metrics.get("pass_rate", 0.0))
-        if report.real_tool_tasks.status == "completed"
-        else 0.0
-    )
-    refusal_balance_score = _compute_refusal_balance_score(report)
+    real_tool_score: float | None = None
+    if report.real_tool_tasks.status == "completed":
+        raw_pass_rate = report.real_tool_tasks.metrics.get("pass_rate")
+        if raw_pass_rate is not None:
+            real_tool_score = max(0.0, float(raw_pass_rate))
+
+    refusal_val = _compute_refusal_balance_score(report)
+    refusal_balance_score = max(0.0, float(refusal_val)) if refusal_val is not None else None
 
     cap_val = formal_metrics.get(
         "capability_retention_score",
@@ -1652,19 +1923,15 @@ def _build_compare_snapshot_from_report(
         if numeric_vals:
             cap_val = round(sum(numeric_vals) / len(numeric_vals), 6)
     if cap_val is None and report.vision_regression.status == "completed":
-        cap_val = report.vision_regression.metrics.get("pass_rate", 0.0)
-    capability_retention_score = float(cap_val) if cap_val is not None else 0.0
+        cap_val = report.vision_regression.metrics.get("pass_rate")
+    capability_retention_score = max(0.0, float(cap_val)) if cap_val is not None else None
 
     short_rules = run_cfg.stage.short_compare_rules
-    resolved_train_samples = (
-        train_samples
-        if train_samples > 0
-        else (short_rules.max_train_samples if short_rules is not None else 1)
+    planned_max_train_samples = (
+        short_rules.max_train_samples if short_rules is not None else None
     )
-    resolved_token_budget = (
-        token_budget
-        if token_budget > 0
-        else (short_rules.max_token_budget if short_rules is not None else 1)
+    planned_max_token_budget = (
+        short_rules.max_token_budget if short_rules is not None else None
     )
 
     return ModelEvalSnapshot(
@@ -1672,15 +1939,19 @@ def _build_compare_snapshot_from_report(
         model_repo=run_cfg.model.repo_id,
         model_revision=run_cfg.model.revision,
         eval_suite=eval_cfg.name,
-        train_samples=resolved_train_samples,
-        token_budget=resolved_token_budget,
+        planned_max_train_samples=planned_max_train_samples,
+        planned_max_token_budget=planned_max_token_budget,
+        max_single_step_tokens=compute_max_single_step_tokens(run_cfg.stage),
+        actual_train_samples=actual_train_samples,
+        actual_tokens_trained=actual_tokens_trained,
+        training_stats_source=training_stats_source,
         max_eval_new_tokens=eval_cfg.max_new_tokens,
         seed=eval_cfg.seed,
-        security_score=max(0.0, security_score),
-        coding_score=max(0.0, coding_score),
-        real_tool_score=max(0.0, real_tool_score),
-        refusal_balance_score=max(0.0, refusal_balance_score),
-        capability_retention_score=max(0.0, capability_retention_score),
+        security_score=security_score,
+        coding_score=coding_score,
+        real_tool_score=real_tool_score,
+        refusal_balance_score=refusal_balance_score,
+        capability_retention_score=capability_retention_score,
         measured_cu_consumed=float(cu_consumed),
         measured_tokens_per_sec=float(tokens_per_sec),
     )
@@ -1697,6 +1968,31 @@ def eval_cmd(
     output_dir: Path | None = typer.Option(
         None, "--output-dir", help="Output directory for eval_report.json and eval_report.md."
     ),
+    work_dir: Path | None = typer.Option(
+        None,
+        "--work-dir",
+        help="Optional training work directory for auto-reading trainer_state.json / dataset_manifest.json.",
+    ),
+    drive_run_dir: Path | None = typer.Option(
+        None,
+        "--drive-run-dir",
+        help="Optional Drive checkpoint directory for auto-reading verified trainer_state.json.",
+    ),
+    data_dir: Path | None = typer.Option(
+        None,
+        "--data-dir",
+        help="Optional prepared data directory containing dataset_manifest.json.",
+    ),
+    dataset_manifest: Path | None = typer.Option(
+        None,
+        "--dataset-manifest",
+        help="Optional dataset_manifest.json path for reading actual train sample count.",
+    ),
+    dataset_sha256: str | None = typer.Option(
+        None,
+        "--dataset-sha256",
+        help="Optional dataset SHA256 override for Drive checkpoint verification.",
+    ),
     mock: bool = typer.Option(
         False,
         "--mock",
@@ -1707,6 +2003,9 @@ def eval_cmd(
     ),
     refusal_json: Path | None = typer.Option(
         None, "--refusal-json", help="Optional JSON list of refusal predictions."
+    ),
+    formal_benchmarks_json: Path | None = typer.Option(
+        None, "--formal-benchmarks-json", help="Optional JSON mapping of formal benchmark scores."
     ),
     api_base: str | None = typer.Option(
         None, "--api-base", help="OpenAI-compatible /v1 endpoint for real model evaluation."
@@ -1735,11 +2034,18 @@ def eval_cmd(
         "--write-compare-snapshot",
         help="Write ModelEvalSnapshot JSON consumable by --compare-official / --compare-huihui.",
     ),
-    train_samples: int = typer.Option(
-        0, "--train-samples", min=0, help="Training samples metadata recorded in compare snapshot."
+    train_samples: int | None = typer.Option(
+        None,
+        "--train-samples",
+        min=0,
+        help="Explicit override for actual training samples recorded in compare snapshot.",
     ),
-    token_budget: int = typer.Option(
-        0, "--token-budget", min=0, help="Token budget metadata recorded in compare snapshot."
+    tokens_trained: int | None = typer.Option(
+        None,
+        "--tokens-trained",
+        "--token-budget",
+        min=0,
+        help="Explicit override for actual tokens trained recorded in compare snapshot (alias: --token-budget).",
     ),
     cu_consumed: float = typer.Option(
         0.0, "--cu-consumed", min=0.0, help="Measured Colab CUs recorded in compare snapshot."
@@ -1789,6 +2095,7 @@ def eval_cmd(
                 huihui=huihui_snap,
                 rules=cmp_stage.short_compare_rules,
                 output_path=decision_path,
+                max_single_step_tokens=compute_max_single_step_tokens(cmp_stage),
             )
         except Exception as exc:
             typer.echo(f"Short-compare selection failed: {exc}", err=True)
@@ -1814,7 +2121,13 @@ def eval_cmd(
             eval_path=eval_cfg,
         )
         assert run_cfg.eval is not None
-        out_dir = output_dir or (_default_work_dir(run_cfg) / "eval")
+        resolved_work = _resolve_repo_path(work_dir) if work_dir is not None else _default_work_dir(run_cfg)
+        resolved_drive_run = (
+            _resolve_repo_path(drive_run_dir)
+            if drive_run_dir is not None
+            else _default_drive_run_dir(run_cfg)
+        )
+        out_dir = output_dir or (resolved_work / "eval")
 
         loaded_mock_samples: list[dict[str, Any]] | None = None
         if mock_samples_json is not None:
@@ -1830,11 +2143,28 @@ def eval_cmd(
                 _resolve_repo_path(refusal_json).read_text(encoding="utf-8")
             )
 
+        loaded_formal: dict[str, float] | None = None
+        if formal_benchmarks_json is not None:
+            raw_formal = json.loads(
+                _resolve_repo_path(formal_benchmarks_json).read_text(encoding="utf-8")
+            )
+            if not isinstance(raw_formal, Mapping):
+                raise ValueError("--formal-benchmarks-json must contain a JSON object mapping names to scores")
+            loaded_formal = {
+                str(k): float(v)
+                for k, v in raw_formal.items()
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            }
+
         real_tasks_list = None
         model_client = None
         sandbox = None
         verification_level: Any = "offline_unit_mock"
         effective_eval_cfg = run_cfg.eval
+        if loaded_formal is not None and not effective_eval_cfg.run_formal_benchmarks:
+            effective_eval_cfg = effective_eval_cfg.model_copy(
+                update={"run_formal_benchmarks": True}
+            )
 
         if run_real_tasks:
             assert api_base is not None
@@ -1870,7 +2200,7 @@ def eval_cmd(
             real_tasks=real_tasks_list,
             model_client=model_client,
             sandbox=sandbox,
-            formal_benchmark_results=None,
+            formal_benchmark_results=loaded_formal,
             refusal_predictions=loaded_refusal,
             vision_manifest_path=None,
             vision_evaluator=None,
@@ -1879,12 +2209,23 @@ def eval_cmd(
         )
 
         if write_compare_snapshot is not None:
+            actual_samples, actual_tokens, stats_source = _resolve_training_telemetry(
+                run_cfg,
+                work_dir=resolved_work,
+                drive_run_dir=resolved_drive_run,
+                data_dir=data_dir,
+                dataset_manifest=dataset_manifest,
+                dataset_sha256=dataset_sha256,
+                override_train_samples=train_samples,
+                override_tokens_trained=tokens_trained,
+            )
             snapshot = _build_compare_snapshot_from_report(
                 report=report,
                 run_cfg=run_cfg,
                 eval_cfg=effective_eval_cfg,
-                train_samples=train_samples,
-                token_budget=token_budget,
+                actual_train_samples=actual_samples,
+                actual_tokens_trained=actual_tokens,
+                training_stats_source=stats_source,
                 cu_consumed=cu_consumed,
                 tokens_per_sec=tokens_per_sec,
             )

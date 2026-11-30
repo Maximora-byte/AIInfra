@@ -13,8 +13,10 @@ from aiinfra.evaluation.agent_loop import (
     run_agent_task,
 )
 from aiinfra.evaluation.compare import (
+    ComparisonIntegrityError,
     ModelEvalSnapshot,
     SelectionDecision,
+    compute_max_single_step_tokens,
     select_winning_base,
 )
 from aiinfra.evaluation.judge import (
@@ -50,6 +52,7 @@ __all__ = [
     "AgentTaskResult",
     "AgentToolExecutor",
     "AgentTurnRecord",
+    "ComparisonIntegrityError",
     "DockerSandboxExecutor",
     "EvalReport",
     "EvalSectionResult",
@@ -69,6 +72,7 @@ __all__ = [
     "ToolExecutionResult",
     "WorkspaceToolExecutor",
     "build_llama_server_command",
+    "compute_max_single_step_tokens",
     "evaluate_refusal_behavior",
     "load_real_tool_tasks",
     "render_markdown_report",
